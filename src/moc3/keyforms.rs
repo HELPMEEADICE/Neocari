@@ -358,12 +358,11 @@ impl Moc3ArtMeshKeyforms {
         self.keyforms.get(slot.index(begin)?).copied()
     }
 
-    pub(super) fn slot_positions(
+    pub(super) fn positions_for_keyform(
         &self,
         mesh_index: usize,
-        slot: super::keyform_bindings::Moc3KeyformSlot,
+        keyform: Moc3ArtMeshKeyformInfo,
     ) -> Option<&[f32]> {
-        let keyform = self.slot_keyform(mesh_index, slot)?;
         let start = usize::try_from(keyform.position_begin_index()).ok()?;
         let len = usize::try_from(*self.vertex_counts.get(mesh_index)?)
             .ok()?

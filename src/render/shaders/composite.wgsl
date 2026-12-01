@@ -58,7 +58,9 @@ fn color_blend(base: vec3<f32>,src: vec3<f32>,mode:u32) -> vec3<f32> {
 }
 @fragment fn fs_composite(input: Output) -> @location(0) vec4<f32> {
     let original = textureSampleLevel(source,source_sampler,input.uv,0.0);
-    let dst = textureLoad(backdrop,vec2<i32>(input.position.xy),0);
+    // The first composite in a layer can use a single transparent texel.
+    let last_texel = vec2<i32>(textureDimensions(backdrop)) - vec2(1);
+    let dst = textureLoad(backdrop,min(vec2<i32>(input.position.xy),last_texel),0);
     var coverage = 1.0;
     if params.modes.z != 0u {
         let m = textureSampleLevel(mask,mask_sampler,input.uv,0.0).r;

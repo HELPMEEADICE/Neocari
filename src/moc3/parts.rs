@@ -134,7 +134,9 @@ impl Moc3Parts {
         let count = usize::try_from(*self.keyform_counts.get(index)?).ok()?;
         let begin = usize::try_from(*self.keyform_begin_indices.get(index)?).ok()?;
         let mut slots = bindings.keyform_slots(band, count, values)?;
-        slots.extend(bindings.blend_shapes.part_slots(index, values)?);
+        bindings
+            .blend_shapes
+            .append_part_slots(index, values, &mut slots)?;
         Some((
             begin,
             slots,
@@ -177,23 +179,32 @@ impl Moc3Parts {
         bindings: &Moc3KeyformBindings,
         parameter_values: &[f32],
     ) -> Option<f32> {
+        self.draw_order_with_slots(part_index, bindings, parameter_values, &mut Vec::new())
+    }
+
+    pub(crate) fn draw_order_with_slots(
+        &self,
+        part_index: usize,
+        bindings: &Moc3KeyformBindings,
+        parameter_values: &[f32],
+        slots: &mut Vec<super::keyform_bindings::Moc3KeyformSlot>,
+    ) -> Option<f32> {
         let keyform_count = usize::try_from(*self.keyform_counts.get(part_index)?).ok()?;
         if keyform_count == 0 {
             return None;
         }
         let begin = usize::try_from(*self.keyform_begin_indices.get(part_index)?).ok()?;
-        let mut slots = bindings.keyform_slots(
+        bindings.keyform_slots_into(
             *self.keyform_binding_band_indices.get(part_index)?,
             keyform_count,
             parameter_values,
+            slots,
         )?;
 
         let mut draw_order = 0.0f32;
-        slots.extend(
-            bindings
-                .blend_shapes
-                .part_slots(part_index, parameter_values)?,
-        );
+        bindings
+            .blend_shapes
+            .append_part_slots(part_index, parameter_values, slots)?;
         for slot in slots {
             let keyform_index = slot.index(begin)?;
             draw_order += *self.keyform_draw_orders.get(keyform_index)? * slot.weight;

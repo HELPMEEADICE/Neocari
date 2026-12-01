@@ -8,7 +8,7 @@
 use std::{error::Error, path::PathBuf, sync::mpsc, time::Duration};
 
 use neocari::{
-    assets::{DecodedTexture, load_moc2_runtime_without_textures},
+    assets::load_moc2_runtime_without_textures,
     core::Matrix44,
     render::wgpu::{WgpuClippingPlan, WgpuLive2dRenderer, WgpuMaskRenderTarget, WgpuMeshBuffers},
 };
@@ -201,17 +201,8 @@ async fn render(options: Options) -> Result<(), Box<dyn Error>> {
         .settings()
         .texture_files()
         .iter()
-        .map(|path| {
-            let texture = DecodedTexture::load(model_dir.join(path))?;
-            Ok(renderer.create_rgba8_texture(
-                &device,
-                &queue,
-                texture.width(),
-                texture.height(),
-                texture.rgba(),
-            )?)
-        })
-        .collect::<Result<Vec<_>, Box<dyn Error>>>()?;
+        .map(|path| renderer.load_png_texture(&device, &queue, model_dir.join(path)))
+        .collect::<Result<Vec<_>, _>>()?;
     let mut mesh_buffers =
         WgpuMeshBuffers::from_drawables(&device, model.meshes()).ok_or("mesh buffers")?;
 
@@ -227,8 +218,13 @@ async fn render(options: Options) -> Result<(), Box<dyn Error>> {
         }
     };
     let transform = renderer.create_transform(&device, &matrix);
+    let mask_size = if model.meshes().iter().any(|mesh| !mesh.masks().is_empty()) {
+        MASK_SIZE
+    } else {
+        1
+    };
     let mask_target: WgpuMaskRenderTarget =
-        renderer.create_mask_render_target(&device, MASK_SIZE)?;
+        renderer.create_mask_render_target(&device, mask_size)?;
 
     let output_texture = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("render_moc2_animation.output"),

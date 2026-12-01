@@ -134,10 +134,11 @@ pub struct MotionCurve {
     target: String,
     id: String,
     first_point: MotionPoint,
-    segments: Vec<MotionSegment>,
+    segments: Box<[MotionSegment]>,
     fade_in_time: Option<f32>,
     fade_out_time: Option<f32>,
     are_beziers_restricted: bool,
+    ordered_ends: bool,
 }
 
 impl MotionCurve {
@@ -177,10 +178,18 @@ impl MotionCurve {
             return Some(self.first_point.value);
         }
 
-        for segment in &self.segments {
-            if time < segment.end().time {
-                return segment.sample(time, self.are_beziers_restricted);
-            }
+        let segment = if self.ordered_ends && self.segments.len() > 8 && !time.is_nan() {
+            let index = self
+                .segments
+                .partition_point(|segment| segment.end().time <= time);
+            self.segments.get(index)
+        } else {
+            self.segments
+                .iter()
+                .find(|segment| time < segment.end().time)
+        };
+        if let Some(segment) = segment {
+            return segment.sample(time, self.are_beziers_restricted);
         }
 
         self.segments
@@ -193,15 +202,19 @@ impl MotionCurve {
 impl MotionCurve {
     fn from_raw(raw: RawMotionCurve, are_beziers_restricted: bool) -> Result<Self> {
         let (first_point, segments) = parse_segments(&raw.segments)?;
+        let ordered_ends = segments
+            .windows(2)
+            .all(|pair| pair[0].end().time <= pair[1].end().time);
 
         Ok(Self {
             target: raw.target,
             id: raw.id,
             first_point,
-            segments,
+            segments: segments.into_boxed_slice(),
             fade_in_time: raw.fade_in_time,
             fade_out_time: raw.fade_out_time,
             are_beziers_restricted,
+            ordered_ends,
         })
     }
 }

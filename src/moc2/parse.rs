@@ -1,6 +1,6 @@
 //! Binary `.moc` reader and scene conversion.
 
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::HashMap, rc::Rc};
 
 use super::{
     Moc2Error,
@@ -20,7 +20,7 @@ const TEXTURE_OPTION_VERSION: u8 = 8;
 const REFLECT_VERSION: u8 = 10;
 const BASE_TARGET: &str = "DST_BASE";
 
-type Ref = Arc<Object>;
+type Ref = Rc<Object>;
 
 #[derive(Debug)]
 #[allow(dead_code)]
@@ -29,7 +29,7 @@ enum Object {
     Array(Vec<Ref>),
     Integers(Vec<i32>),
     Floats(Vec<f32>),
-    Doubles(Vec<f64>),
+    Doubles,
     Avatar {
         drawables: Ref,
         deformers: Ref,
@@ -46,37 +46,9 @@ enum Object {
         deformers: Ref,
         drawables: Ref,
     },
-    Mesh {
-        id: Option<String>,
-        target: Option<String>,
-        pivots: Ref,
-        draw_orders: Ref,
-        opacities: Ref,
-        texture: i32,
-        point_count: usize,
-        polygon_count: usize,
-        indices: Ref,
-        positions: Ref,
-        uvs: Ref,
-        flags: i32,
-        clips: Option<String>,
-    },
-    Warp {
-        id: Option<String>,
-        target: Option<String>,
-        columns: usize,
-        rows: usize,
-        pivots: Ref,
-        positions: Ref,
-        opacities: Option<Ref>,
-    },
-    Rotation {
-        id: Option<String>,
-        target: Option<String>,
-        pivots: Ref,
-        affines: Ref,
-        opacities: Option<Ref>,
-    },
+    Mesh(Box<RawMesh>),
+    Warp(Box<RawWarp>),
+    Rotation(Box<RawRotation>),
     PivotManager(Ref),
     ParameterPivots {
         id: Option<String>,
@@ -98,6 +70,45 @@ enum Object {
         default: f32,
     },
     ParameterSet(Ref),
+}
+
+// Meshes and deformers are much larger than individual keyforms and arrays.
+// Store their payloads separately to keep every other object table entry small.
+#[derive(Debug)]
+struct RawMesh {
+    id: Option<String>,
+    target: Option<String>,
+    pivots: Ref,
+    draw_orders: Ref,
+    opacities: Ref,
+    texture: i32,
+    point_count: usize,
+    polygon_count: usize,
+    indices: Ref,
+    positions: Ref,
+    uvs: Ref,
+    flags: i32,
+    clips: Option<String>,
+}
+
+#[derive(Debug)]
+struct RawWarp {
+    id: Option<String>,
+    target: Option<String>,
+    columns: usize,
+    rows: usize,
+    pivots: Ref,
+    positions: Ref,
+    opacities: Option<Ref>,
+}
+
+#[derive(Debug)]
+struct RawRotation {
+    id: Option<String>,
+    target: Option<String>,
+    pivots: Ref,
+    affines: Ref,
+    opacities: Option<Ref>,
 }
 
 /// Parses a `.moc` file into a typed, animatable scene.
@@ -122,7 +133,7 @@ pub(crate) fn parse_scene(bytes: &[u8]) -> Result<Moc2Scene, Moc2Error> {
     }
     // Object references are fully resolved once the root is parsed. Release the
     // parser index while keeping the reachable graph alive through `root`.
-    reader.objects.clear();
+    drop(reader);
 
     let Object::Model {
         parameters,
@@ -176,18 +187,20 @@ pub(crate) fn parse_scene(bytes: &[u8]) -> Result<Moc2Scene, Moc2Error> {
         });
     }
 
-    let deformers = convert_deformers(&part_deformers, &mut registry)?;
-    let mut deformer_index: HashMap<String, usize> = HashMap::new();
+    // The typed scene can replace each raw object as it is converted.
+    drop(root);
+    let deformers = convert_deformers(part_deformers, &mut registry)?;
+    let mut deformer_index: HashMap<&str, usize> = HashMap::new();
     for (index, deformer) in deformers.iter().enumerate() {
-        deformer_index.entry(deformer.id.clone()).or_insert(index);
+        deformer_index.entry(&deformer.id).or_insert(index);
     }
 
     let mut drawables = Vec::with_capacity(part_drawables.len());
     let mut clip_ids = Vec::with_capacity(part_drawables.len());
-    for (index, (object, part_index)) in part_drawables.iter().enumerate() {
+    for (index, (object, part_index)) in part_drawables.into_iter().enumerate() {
         let (drawable, clips) =
-            convert_drawable(object, *part_index, &deformer_index, &mut registry)?;
-        parts_data[*part_index].drawables.push(index);
+            convert_drawable(&object, part_index, &deformer_index, &mut registry)?;
+        parts_data[part_index].drawables.push(index);
         drawables.push(drawable);
         clip_ids.push(clips);
     }
@@ -288,15 +301,21 @@ fn pivot_table(
     let Object::PivotManager(list) = pivots.as_ref() else {
         return Err(Moc2Error::InvalidData("expected a pivot manager"));
     };
-    let mut dimensions = Vec::new();
-    for item in object_array(list)? {
+    let axes = object_array(list)?;
+    if axes.len() > super::scene::MAX_PIVOT_DIMENSIONS {
+        return Err(Moc2Error::InvalidData(
+            "pivot table has too many dimensions",
+        ));
+    }
+    let mut dimensions = Vec::with_capacity(axes.len());
+    for item in axes {
         let Object::ParameterPivots { id, values } = item.as_ref() else {
             return Err(Moc2Error::InvalidData("invalid pivot table entry"));
         };
         let id = id.as_deref().ok_or(Moc2Error::InvalidData(
             "pivot dimension has no parameter id",
         ))?;
-        let values = float_array(values)?.to_vec();
+        let values = float_array(values)?;
         if values.is_empty() {
             return Err(Moc2Error::InvalidData("empty parameter pivot list"));
         }
@@ -307,7 +326,7 @@ fn pivot_table(
         }
         dimensions.push(Moc2PivotDimension {
             parameter_index: registry.resolve(id),
-            values,
+            values: values.to_vec(),
         });
     }
     Moc2PivotTable::new(dimensions).ok_or(Moc2Error::InvalidData(
@@ -332,13 +351,17 @@ fn pivot_values(values: &Ref, pivot_count: usize, stride: usize) -> Result<Vec<f
             if keyforms.len() != pivot_count {
                 return Err(Moc2Error::InvalidData("pivot keyform count is invalid"));
             }
-            let mut output = Vec::with_capacity(expected);
             for keyform in keyforms {
-                let values = float_array(keyform)?;
-                if values.len() != stride {
+                if float_array(keyform)?.len() != stride {
                     return Err(Moc2Error::InvalidData("pivot keyform lengths differ"));
                 }
-                output.extend_from_slice(values);
+            }
+            let mut output = Vec::new();
+            output
+                .try_reserve_exact(expected)
+                .map_err(|_| Moc2Error::InvalidData("pivot data is too large"))?;
+            for keyform in keyforms {
+                output.extend_from_slice(float_array(keyform)?);
             }
             Ok(output)
         }
@@ -347,21 +370,22 @@ fn pivot_values(values: &Ref, pivot_count: usize, stride: usize) -> Result<Vec<f
 }
 
 fn convert_deformers(
-    objects: &[Ref],
+    objects: Vec<Ref>,
     registry: &mut ParameterRegistry,
 ) -> Result<Vec<Moc2Deformer>, Moc2Error> {
     let mut parsed = Vec::with_capacity(objects.len());
     for object in objects {
         parsed.push(match object.as_ref() {
-            Object::Warp {
-                id,
-                target,
-                columns,
-                rows,
-                pivots,
-                positions,
-                opacities,
-            } => {
+            Object::Warp(raw) => {
+                let RawWarp {
+                    id,
+                    target,
+                    columns,
+                    rows,
+                    pivots,
+                    positions,
+                    opacities,
+                } = raw.as_ref();
                 let pivots = pivot_table(pivots, registry)?;
                 let x_cells = *rows;
                 let y_cells = *columns;
@@ -391,13 +415,14 @@ fn convert_deformers(
                     opacities,
                 }
             }
-            Object::Rotation {
-                id,
-                target,
-                pivots,
-                affines,
-                opacities,
-            } => {
+            Object::Rotation(raw) => {
+                let RawRotation {
+                    id,
+                    target,
+                    pivots,
+                    affines,
+                    opacities,
+                } = raw.as_ref();
                 let pivots = pivot_table(pivots, registry)?;
                 let affines = object_array(affines)?
                     .iter()
@@ -515,10 +540,13 @@ struct ParsedDeformer {
 fn convert_drawable(
     object: &Ref,
     part_index: usize,
-    deformer_index: &HashMap<String, usize>,
+    deformer_index: &HashMap<&str, usize>,
     registry: &mut ParameterRegistry,
 ) -> Result<(Moc2Drawable, Vec<String>), Moc2Error> {
-    let Object::Mesh {
+    let Object::Mesh(raw) = object.as_ref() else {
+        return Err(Moc2Error::InvalidData("drawable list contains a non-mesh"));
+    };
+    let RawMesh {
         id,
         target,
         pivots,
@@ -532,10 +560,7 @@ fn convert_drawable(
         uvs,
         flags,
         clips,
-    } = object.as_ref()
-    else {
-        return Err(Moc2Error::InvalidData("drawable list contains a non-mesh"));
-    };
+    } = raw.as_ref();
     if flags & 1 != 0 {
         return Err(Moc2Error::UnsupportedTextureOption(*flags));
     }
@@ -741,9 +766,6 @@ impl<'a> Reader<'a> {
     fn read_bool(&mut self) -> Result<bool, Moc2Error> {
         Ok(self.read_byte()? != 0)
     }
-    fn read_f64(&mut self) -> Result<f64, Moc2Error> {
-        Ok(f64::from_bits(u64::from_be_bytes(self.read_exact()?)))
-    }
     fn read_string(&mut self) -> Result<String, Moc2Error> {
         self.align();
         let len = self.read_number()? as usize;
@@ -767,37 +789,37 @@ impl<'a> Reader<'a> {
             Ok(len)
         }
     }
-    fn read_ints(&mut self) -> Result<Object, Moc2Error> {
+    fn array_bytes<const N: usize>(&mut self) -> Result<&'a [[u8; N]], Moc2Error> {
         let len = self.array_length()?;
+        let (chunks, _) = self.bytes[self.offset..].as_chunks::<N>();
+        let data = chunks
+            .get(..len)
+            .ok_or_else(|| Moc2Error::UnexpectedEof(self.offset + chunks.len() * N))?;
+        self.offset += data.len() * N;
+        Ok(data)
+    }
+    fn read_ints(&mut self) -> Result<Object, Moc2Error> {
+        let data = self.array_bytes::<4>()?;
         let mut values = Vec::new();
         values
-            .try_reserve_exact(len)
+            .try_reserve_exact(data.len())
             .map_err(|_| Moc2Error::InvalidData("integer array allocation failed"))?;
-        for _ in 0..len {
-            values.push(self.read_i32()?);
-        }
+        values.extend(data.iter().copied().map(i32::from_be_bytes));
         Ok(Object::Integers(values))
     }
     fn read_doubles(&mut self) -> Result<Object, Moc2Error> {
-        let len = self.array_length()?;
-        let mut values = Vec::new();
-        values
-            .try_reserve_exact(len)
-            .map_err(|_| Moc2Error::InvalidData("double array allocation failed"))?;
-        for _ in 0..len {
-            values.push(self.read_f64()?);
-        }
-        Ok(Object::Doubles(values))
+        // No scene field consumes doubles. Keep the object reference slot and
+        // validate its entire payload without materializing unused numbers.
+        self.array_bytes::<8>()?;
+        Ok(Object::Doubles)
     }
     fn read_floats(&mut self) -> Result<Object, Moc2Error> {
-        let len = self.array_length()?;
+        let data = self.array_bytes::<4>()?;
         let mut values = Vec::new();
         values
-            .try_reserve_exact(len)
+            .try_reserve_exact(data.len())
             .map_err(|_| Moc2Error::InvalidData("float array allocation failed"))?;
-        for _ in 0..len {
-            values.push(self.read_f32()?);
-        }
+        values.extend(data.iter().copied().map(f32::from_be_bytes));
         Ok(Object::Floats(values))
     }
     fn read_optional_text(&mut self) -> Result<Option<String>, Moc2Error> {
@@ -845,7 +867,7 @@ impl<'a> Reader<'a> {
                 let len = self.array_length()?;
                 let mut values = Vec::new();
                 values
-                    .try_reserve_exact(len)
+                    .try_reserve_exact(len.min(self.bytes.len() - self.offset))
                     .map_err(|_| Moc2Error::InvalidData("object array allocation failed"))?;
                 for _ in 0..len {
                     values.push(
@@ -877,8 +899,8 @@ impl<'a> Reader<'a> {
             ),
             _ => return Err(Moc2Error::UnsupportedObjectType(kind)),
         };
-        let object = Arc::new(object);
-        self.objects.push(Some(Arc::clone(&object)));
+        let object = Rc::new(object);
+        self.objects.push(Some(Rc::clone(&object)));
         Ok(Some(object))
     }
     fn read_model(&mut self) -> Result<Object, Moc2Error> {
@@ -930,8 +952,8 @@ impl<'a> Reader<'a> {
             .read_object()?
             .ok_or(Moc2Error::InvalidData("null mesh pivot manager"))?;
         let _average_order = self.read_i32()?;
-        let draw_orders = Arc::new(self.read_ints()?);
-        let opacities = Arc::new(self.read_floats()?);
+        let draw_orders = Rc::new(self.read_ints()?);
+        let opacities = Rc::new(self.read_floats()?);
         let clips = if self.version >= CLIP_ID_VERSION {
             self.read_optional_clip()?
         } else {
@@ -960,7 +982,7 @@ impl<'a> Reader<'a> {
         } else {
             0
         };
-        Ok(Object::Mesh {
+        Ok(Object::Mesh(Box::new(RawMesh {
             id,
             target,
             pivots,
@@ -974,7 +996,7 @@ impl<'a> Reader<'a> {
             uvs,
             flags,
             clips,
-        })
+        })))
     }
     fn read_warp(&mut self) -> Result<Object, Moc2Error> {
         let id = self.read_optional_text()?;
@@ -994,11 +1016,11 @@ impl<'a> Reader<'a> {
             .read_object()?
             .ok_or(Moc2Error::InvalidData("null warp positions"))?;
         let opacities = if self.version >= OPACITY_VERSION {
-            Some(Arc::new(self.read_floats()?))
+            Some(Rc::new(self.read_floats()?))
         } else {
             None
         };
-        Ok(Object::Warp {
+        Ok(Object::Warp(Box::new(RawWarp {
             id,
             target,
             columns,
@@ -1006,7 +1028,7 @@ impl<'a> Reader<'a> {
             pivots,
             positions,
             opacities,
-        })
+        })))
     }
     fn read_rotation(&mut self) -> Result<Object, Moc2Error> {
         let id = self.read_optional_text()?;
@@ -1018,17 +1040,17 @@ impl<'a> Reader<'a> {
             .read_object()?
             .ok_or(Moc2Error::InvalidData("null affine array"))?;
         let opacities = if self.version >= OPACITY_VERSION {
-            Some(Arc::new(self.read_floats()?))
+            Some(Rc::new(self.read_floats()?))
         } else {
             None
         };
-        Ok(Object::Rotation {
+        Ok(Object::Rotation(Box::new(RawRotation {
             id,
             target,
             pivots,
             affines,
             opacities,
-        })
+        })))
     }
     fn read_param_pivots(&mut self) -> Result<Object, Moc2Error> {
         let id = self.read_optional_text()?;
@@ -1084,6 +1106,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn truncated_numeric_arrays_report_the_first_incomplete_element() {
+        for (kind, stride) in [(16, 4), (26, 8), (27, 4)] {
+            let mut bytes = vec![kind, 3];
+            bytes.resize(2 + stride + 1, 0);
+            let mut reader = Reader::new(&bytes);
+            assert_eq!(
+                reader.read_object().unwrap_err(),
+                Moc2Error::UnexpectedEof(2 + stride)
+            );
+        }
+    }
+
+    #[test]
+    fn keyform_length_is_checked_before_reserving_the_output() {
+        let keyforms = Rc::new(Object::Array(vec![Rc::new(Object::Floats(vec![0.0]))]));
+        assert_eq!(
+            pivot_values(&keyforms, 1, usize::MAX),
+            Err(Moc2Error::InvalidData("pivot keyform lengths differ"))
+        );
+    }
+
+    #[test]
     fn null_objects_preserve_deformer_reference_indices() {
         // A null still occupies slot 1. The parent ID is slot 2, and the
         // following ID must not be mistaken for it (Mashiro school_summer-2023).
@@ -1111,7 +1155,7 @@ mod tests {
         let parent = reader.read_object().unwrap().unwrap();
         reader.read_object().unwrap();
         let reference = reader.read_object().unwrap().unwrap();
-        assert!(Arc::ptr_eq(&parent, &reference));
+        assert!(Rc::ptr_eq(&parent, &reference));
         assert!(matches!(reference.as_ref(), Object::Text(id) if id == "B_ARM_R_c.02"));
     }
 
@@ -1127,7 +1171,7 @@ mod tests {
         assert!(reader.read_object().unwrap().is_none());
         let id = reader.read_object().unwrap().unwrap();
         let reference = reader.read_object().unwrap().unwrap();
-        assert!(Arc::ptr_eq(&id, &reference));
+        assert!(Rc::ptr_eq(&id, &reference));
         assert_eq!(reader.objects.len(), 2);
     }
 

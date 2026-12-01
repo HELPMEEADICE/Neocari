@@ -383,66 +383,56 @@ impl Moc2PivotTable {
         self.pivot_count
     }
 
+    pub(crate) fn inputs_changed(&self, previous: &[f32], current: &[f32]) -> bool {
+        self.dimensions.iter().any(|axis| {
+            let i = axis.parameter_index;
+            previous[i].to_bits() != current[i].to_bits()
+        })
+    }
+
     /// Evaluates the pivot table for the current parameter values.
     ///
     /// Returns `None` when the table is malformed, or when a parameter index is
     /// outside `parameter_values`.
     pub fn sample(&self, parameter_values: &[f32]) -> Option<Moc2PivotSample> {
-        let mut pivot_indices = [0usize; MAX_PIVOT_DIMENSIONS];
-        let mut dimension_fractions = [0.0f32; MAX_PIVOT_DIMENSIONS];
+        let mut strides = [0usize; MAX_PIVOT_DIMENSIONS];
+        let mut fractions = [0.0f32; MAX_PIVOT_DIMENSIONS];
+        let mut interpolated_dimensions = 0usize;
+        let mut base = 0usize;
+        let mut stride = 1usize;
         let mut outside = false;
 
-        for (dimension_index, dimension) in self.dimensions.iter().enumerate() {
+        for dimension in &self.dimensions {
             let value = *parameter_values.get(dimension.parameter_index)?;
             let values = &dimension.values;
             let (pivot_index, fraction, outside_value) = locate_pivot(values, value);
-            pivot_indices[dimension_index] = pivot_index;
-            dimension_fractions[dimension_index] = fraction;
             outside |= outside_value;
-        }
-
-        let corner_count = 1usize << self.dimensions.len();
-        let mut indices = [0usize; MAX_PIVOT_CORNERS];
-        let mut fractions = [0.0f32; MAX_PIVOT_DIMENSIONS];
-        let mut interpolated_dimensions = 0usize;
-        let mut stride = 1usize;
-        let mut bit_group = 1usize;
-
-        for (dimension_index, dimension) in self.dimensions.iter().enumerate() {
-            let pivot_index = pivot_indices[dimension_index];
-            let fraction = dimension_fractions[dimension_index];
-
-            if fraction == 0.0 {
-                let base = pivot_index * stride;
-                for index in &mut indices[..corner_count] {
-                    *index += base;
-                }
-            } else {
-                let low = pivot_index * stride;
-                let high = (pivot_index + 1) * stride;
-                for (corner, index) in indices[..corner_count].iter_mut().enumerate() {
-                    *index += if (corner / bit_group).is_multiple_of(2) {
-                        low
-                    } else {
-                        high
-                    };
-                }
+            base += pivot_index * stride;
+            if fraction != 0.0 {
+                strides[interpolated_dimensions] = stride;
                 fractions[interpolated_dimensions] = fraction;
                 interpolated_dimensions += 1;
-                bit_group *= 2;
             }
-
-            stride = stride.checked_mul(dimension.values.len())?;
+            stride = stride.checked_mul(values.len())?;
         }
 
         if stride != self.pivot_count {
             return None;
         }
-
+        let mut indices = [0usize; MAX_PIVOT_CORNERS];
+        indices[0] = base;
+        let mut corner_count = 1;
+        for &step in &strides[..interpolated_dimensions] {
+            let (low, high) = indices.split_at_mut(corner_count);
+            for (dest, index) in high.iter_mut().zip(low) {
+                *dest = *index + step;
+            }
+            corner_count *= 2;
+        }
         Some(Moc2PivotSample {
             indices,
             fractions,
-            corner_count: 1usize << interpolated_dimensions,
+            corner_count,
             interpolated_dimensions,
             outside,
         })
@@ -601,6 +591,10 @@ pub struct Moc2Scene {
 }
 
 impl Moc2Scene {
+    pub(crate) fn from_bytes(bytes: &[u8]) -> Result<Self, super::Moc2Error> {
+        super::parse::parse_scene(bytes)
+    }
+
     pub(crate) fn from_parts(
         format_version: u8,
         canvas: Moc2Canvas,
@@ -763,6 +757,17 @@ mod tests {
         assert_eq!(sample.indices(), &[0, 1, 2, 3]);
         let values = [0.0, 10.0, 20.0, 30.0];
         assert!((sample.interpolate_float(&values).unwrap() - 15.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn interpolated_axes_keep_strides_across_fixed_keyforms() {
+        let axes = (0..MAX_PIVOT_DIMENSIONS)
+            .map(|i| dimension(i, &[0.0, 1.0]))
+            .collect();
+        let table = Moc2PivotTable::new(axes).unwrap();
+        let sample = table.sample(&[1.0, 0.25, 0.0, 1.0, 0.75, 1.0]).unwrap();
+        assert_eq!(sample.indices(), &[41, 43, 57, 59]);
+        assert_eq!(sample.fractions(), &[0.25, 0.75]);
     }
 
     #[test]

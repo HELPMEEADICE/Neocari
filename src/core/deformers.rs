@@ -25,6 +25,16 @@ pub fn rotation_deformer_transform_point(
     flip_x: bool,
     flip_y: bool,
 ) -> Vector2 {
+    rotation_transform(angle_degrees, scale, translation, flip_x, flip_y)(point)
+}
+
+fn rotation_transform(
+    angle_degrees: f32,
+    scale: f32,
+    translation: Vector2,
+    flip_x: bool,
+    flip_y: bool,
+) -> impl Fn(Vector2) -> Vector2 {
     let theta = degrees_to_radian(angle_degrees);
     let cos = theta.cos();
     let sin = theta.sin();
@@ -36,10 +46,12 @@ pub fn rotation_deformer_transform_point(
     let m10 = sin * scale * sign_x;
     let m11 = cos * scale * sign_y;
 
-    Vector2::new(
-        m00 * point.x() + m01 * point.y() + translation.x(),
-        m10 * point.x() + m11 * point.y() + translation.y(),
-    )
+    move |point| {
+        Vector2::new(
+            m00 * point.x() + m01 * point.y() + translation.x(),
+            m10 * point.x() + m11 * point.y() + translation.y(),
+        )
+    }
 }
 
 pub fn transform_art_mesh_vertices_by_deformers(
@@ -49,33 +61,52 @@ pub fn transform_art_mesh_vertices_by_deformers(
     let mut out = vertices.to_vec();
 
     for transform in transforms {
-        for vertex in &mut out {
-            *vertex = match *transform {
-                DeformerTransform::Rotation {
-                    angle_degrees,
-                    scale,
-                    translation,
-                    flip_x,
-                    flip_y,
-                } => rotation_deformer_transform_point(
-                    *vertex,
-                    angle_degrees,
-                    scale,
-                    translation,
-                    flip_x,
-                    flip_y,
-                ),
-                DeformerTransform::Warp {
-                    grid,
-                    cols,
-                    rows,
-                    interpolation,
-                } => warp_deformer_transform_target(*vertex, grid, cols, rows, interpolation)?,
-            };
-        }
+        transform.apply_to_vertices(&mut out)?;
     }
-
     Some(out)
+}
+
+impl DeformerTransform<'_> {
+    pub(crate) fn apply_to_vertices(self, vertices: &mut [Vector2]) -> Option<()> {
+        if vertices.is_empty() {
+            return Some(());
+        }
+        match self {
+            Self::Rotation {
+                angle_degrees,
+                scale,
+                translation,
+                flip_x,
+                flip_y,
+            } => {
+                let transform =
+                    rotation_transform(angle_degrees, scale, translation, flip_x, flip_y);
+                for point in vertices {
+                    *point = transform(*point);
+                }
+            }
+            Self::Warp {
+                grid,
+                cols,
+                rows,
+                interpolation,
+            } => {
+                let grid = WarpGrid::new(grid, cols, rows, interpolation)?;
+                let mut basis = None;
+                for point in vertices {
+                    *point = if inside_grid(*point) {
+                        grid.inside(*point)?
+                    } else {
+                        grid.outside(
+                            *point,
+                            basis.get_or_insert_with(|| grid.extrapolation_basis()),
+                        )
+                    };
+                }
+            }
+        }
+        Some(())
+    }
 }
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
@@ -91,36 +122,14 @@ pub fn warp_deformer_transform_inside(
     rows: usize,
     interpolation: WarpInterpolation,
 ) -> Option<Vector2> {
-    if !(0.0..1.0).contains(&local_point.x()) || !(0.0..1.0).contains(&local_point.y()) {
+    if !inside_grid(local_point) {
         return None;
     }
+    WarpGrid::new(grid, cols, rows, interpolation)?.inside(local_point)
+}
 
-    let stride = cols.checked_add(1)?;
-    let required = stride.checked_mul(rows.checked_add(1)?)?;
-    if grid.len() < required {
-        return None;
-    }
-
-    let u = local_point.x() * cols as f32;
-    let v = local_point.y() * rows as f32;
-    let i = u.trunc() as usize;
-    let j = v.trunc() as usize;
-    let s = u - i as f32;
-    let t = v - j as f32;
-
-    if i >= cols || j >= rows {
-        return None;
-    }
-
-    let c00 = grid[j * stride + i];
-    let c10 = grid[j * stride + i + 1];
-    let c01 = grid[(j + 1) * stride + i];
-    let c11 = grid[(j + 1) * stride + i + 1];
-
-    Some(match interpolation {
-        WarpInterpolation::Quad => bilinear_cell(s, t, c00, c10, c01, c11),
-        WarpInterpolation::Triangle => triangle_cell(s, t, c00, c10, c01, c11),
-    })
+fn inside_grid(point: Vector2) -> bool {
+    (0.0..1.0).contains(&point.x()) && (0.0..1.0).contains(&point.y())
 }
 
 pub fn warp_deformer_transform_target(
@@ -130,37 +139,105 @@ pub fn warp_deformer_transform_target(
     rows: usize,
     interpolation: WarpInterpolation,
 ) -> Option<Vector2> {
-    if (0.0..1.0).contains(&local_point.x()) && (0.0..1.0).contains(&local_point.y()) {
-        return warp_deformer_transform_inside(local_point, grid, cols, rows, interpolation);
+    let grid = WarpGrid::new(grid, cols, rows, interpolation)?;
+    if inside_grid(local_point) {
+        grid.inside(local_point)
+    } else {
+        Some(grid.outside(local_point, &grid.extrapolation_basis()))
+    }
+}
+
+struct WarpGrid<'a> {
+    grid: &'a [Vector2],
+    cols: usize,
+    rows: usize,
+    stride: usize,
+    interpolation: WarpInterpolation,
+}
+
+impl<'a> WarpGrid<'a> {
+    fn new(
+        grid: &'a [Vector2],
+        cols: usize,
+        rows: usize,
+        interpolation: WarpInterpolation,
+    ) -> Option<Self> {
+        let stride = cols.checked_add(1)?;
+        let required = stride.checked_mul(rows.checked_add(1)?)?;
+        if cols == 0 || rows == 0 || grid.len() < required {
+            return None;
+        }
+        Some(Self {
+            grid,
+            cols,
+            rows,
+            stride,
+            interpolation,
+        })
     }
 
-    let stride = cols.checked_add(1)?;
-    let required = stride.checked_mul(rows.checked_add(1)?)?;
-    if cols == 0 || rows == 0 || grid.len() < required {
-        return None;
+    fn extrapolation_basis(&self) -> WarpExtrapBasis {
+        WarpExtrapBasis::from_corners(self.grid, self.rows, self.cols, self.stride)
     }
 
-    let (x, y) = (local_point.x(), local_point.y());
-    let basis = WarpExtrapBasis::from_corners(grid, rows, cols, stride);
+    fn inside(&self, local_point: Vector2) -> Option<Vector2> {
+        let Self {
+            grid,
+            cols,
+            rows,
+            stride,
+            interpolation,
+        } = *self;
+        let u = local_point.x() * cols as f32;
+        let v = local_point.y() * rows as f32;
+        let i = u.trunc() as usize;
+        let j = v.trunc() as usize;
+        let s = u - i as f32;
+        let t = v - j as f32;
 
-    if !(-2.0..3.0).contains(&x) || !(-2.0..3.0).contains(&y) {
-        return Some(Vector2::new(
-            basis.dpdv.x() * x + basis.center.x() + basis.dpdu.x() * y,
-            basis.dpdv.y() * x + basis.center.y() + basis.dpdu.y() * y,
-        ));
+        if i >= cols || j >= rows {
+            return None;
+        }
+
+        let c00 = grid[j * stride + i];
+        let c10 = grid[j * stride + i + 1];
+        let c01 = grid[(j + 1) * stride + i];
+        let c11 = grid[(j + 1) * stride + i + 1];
+
+        Some(match interpolation {
+            WarpInterpolation::Quad => bilinear_cell(s, t, c00, c10, c01, c11),
+            WarpInterpolation::Triangle => triangle_cell(s, t, c00, c10, c01, c11),
+        })
     }
 
-    let cell = basis.extrap_cell(
-        x,
-        y,
-        x * cols as f32,
-        y * rows as f32,
-        rows,
-        cols,
-        stride,
-        grid,
-    );
-    Some(triangle_interpolate(&cell))
+    fn outside(&self, point: Vector2, basis: &WarpExtrapBasis) -> Vector2 {
+        let Self {
+            grid,
+            cols,
+            rows,
+            stride,
+            ..
+        } = *self;
+        let (x, y) = (point.x(), point.y());
+        if !(-2.0..3.0).contains(&x) || !(-2.0..3.0).contains(&y) {
+            return Vector2::new(
+                basis.dpdv.x() * x + basis.center.x() + basis.dpdu.x() * y,
+                basis.dpdv.y() * x + basis.center.y() + basis.dpdu.y() * y,
+            );
+        }
+
+        let cell = basis.extrap_cell(
+            x,
+            y,
+            x * cols as f32,
+            y * rows as f32,
+            rows,
+            cols,
+            stride,
+            grid,
+        );
+        triangle_interpolate(&cell)
+    }
 }
 
 struct WarpCell {

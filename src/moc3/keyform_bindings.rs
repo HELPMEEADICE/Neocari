@@ -1,7 +1,4 @@
-use crate::{
-    Result,
-    core::{KeyformAxis, compute_keyform_axis_interval, expand_keyform_runtime_slots},
-};
+use crate::{Result, core::compute_keyform_axis_interval};
 
 use super::{
     Moc3CountInfo, Moc3Header, Moc3SectionOffsets,
@@ -49,6 +46,36 @@ impl Moc3KeyformSlot {
 }
 
 impl Moc3KeyformBindings {
+    /// Both the ordinary bindings and Blend Shape weight limits can change a pose.
+    pub(super) fn pose_changed(
+        &self,
+        band: i32,
+        target: super::blend_shapes::BlendTarget,
+        values: &[f32],
+        previous: Option<&[u32]>,
+    ) -> bool {
+        let Some(previous) = previous else {
+            return true;
+        };
+        let changed = |parameter: usize| {
+            previous.get(parameter).copied() != values.get(parameter).map(|v| v.to_bits())
+        };
+        if band >= 0
+            && !self.band_begin_indices.is_empty()
+            && self.band_keyform_bindings(band).is_none_or(|bindings| {
+                bindings.iter().any(|&i| {
+                    usize::try_from(i)
+                        .ok()
+                        .and_then(|i| self.binding_parameter_indices.get(i))
+                        .is_none_or(|&p| changed(p))
+                })
+            })
+        {
+            return true;
+        }
+        self.blend_shapes.depends_on_change(target, changed)
+    }
+
     pub(super) fn band_is_in_range(
         &self,
         band_index: i32,
@@ -186,69 +213,71 @@ impl Moc3KeyformBindings {
         keyform_count: usize,
         parameter_values: &[f32],
     ) -> Option<Vec<Moc3KeyformSlot>> {
+        let mut slots = Vec::new();
+        self.keyform_slots_into(band_index, keyform_count, parameter_values, &mut slots)?;
+        Some(slots)
+    }
+
+    pub(super) fn keyform_slots_into(
+        &self,
+        band_index: i32,
+        keyform_count: usize,
+        parameter_values: &[f32],
+        slots: &mut Vec<Moc3KeyformSlot>,
+    ) -> Option<()> {
         if keyform_count == 0 {
             return None;
         }
-
-        if keyform_count == 1 {
-            return Some(vec![Moc3KeyformSlot {
-                local_index: 0,
-                global_index: None,
-                weight: 1.0,
-            }]);
+        slots.clear();
+        slots.push(Moc3KeyformSlot {
+            local_index: 0,
+            global_index: None,
+            weight: 1.0,
+        });
+        if keyform_count == 1 || band_index < 0 {
+            return Some(());
         }
 
-        if band_index < 0 {
-            return Some(vec![Moc3KeyformSlot {
-                local_index: 0,
-                global_index: None,
-                weight: 1.0,
-            }]);
-        }
-
-        let bindings = self.band_keyform_bindings(band_index)?;
-        if bindings.is_empty() {
-            return Some(vec![Moc3KeyformSlot {
-                local_index: 0,
-                global_index: None,
-                weight: 1.0,
-            }]);
-        }
-
-        let mut axes = Vec::with_capacity(bindings.len());
         let mut stride = 1usize;
-        for &binding_index in bindings {
-            let binding_index = usize::try_from(binding_index).ok()?;
-            let keys = self.binding_keys(binding_index)?;
-            let parameter_index = *self.binding_parameter_indices.get(binding_index)?;
-            let parameter_value = parameter_values
-                .get(parameter_index)
-                .copied()
-                .unwrap_or(0.0);
-            let interval = moc3_keyform_axis_interval(keys, parameter_value)?;
-            let active_index = interval.left_index() + usize::from(interval.t() != 0.0);
-            if active_index >= keys.len() {
+        for &binding in self.band_keyform_bindings(band_index)? {
+            let binding = usize::try_from(binding).ok()?;
+            let keys = self.binding_keys(binding)?;
+            let parameter = *self.binding_parameter_indices.get(binding)?;
+            let interval = moc3_keyform_axis_interval(
+                keys,
+                parameter_values.get(parameter).copied().unwrap_or(0.0),
+            )?;
+            let left = interval.left_index();
+            let t = interval.t();
+            let next_stride = stride.checked_mul(keys.len())?;
+            let offset = left.checked_mul(stride)?;
+            if left + usize::from(t != 0.0) >= keys.len() {
                 return None;
             }
-            axes.push(KeyformAxis::new(
-                interval.left_index(),
-                interval.t(),
-                stride,
-            ));
-            stride = stride.checked_mul(keys.len())?;
+            if t == 0.0 {
+                for slot in &mut *slots {
+                    slot.local_index += offset;
+                }
+            } else {
+                // Each new axis is the next mask bit. Keep every left branch
+                // before every right branch, including zero-weight endpoints.
+                let count = slots.len();
+                if count.checked_mul(2)? > keyform_count {
+                    return None;
+                }
+                slots.reserve(count);
+                for index in 0..count {
+                    let mut right = slots[index];
+                    slots[index].local_index += offset;
+                    slots[index].weight *= 1.0 - t;
+                    right.local_index += offset + stride;
+                    right.weight *= t;
+                    slots.push(right);
+                }
+            }
+            stride = next_stride;
         }
-
-        let slots = expand_keyform_runtime_slots(&axes)
-            .into_iter()
-            .map(|slot| {
-                (slot.flat_index() < keyform_count).then_some(Moc3KeyformSlot {
-                    local_index: slot.flat_index(),
-                    global_index: None,
-                    weight: slot.weight(),
-                })
-            })
-            .collect::<Option<Vec<_>>>()?;
-        Some(slots)
+        (slots.last()?.local_index < keyform_count).then_some(())
     }
 
     fn band_keyform_bindings(&self, band_index: i32) -> Option<&[i32]> {
@@ -317,6 +346,50 @@ fn expand_binding_parameter_indices(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reusing_slots_preserves_axis_order_weights_and_zero_weight_endpoints() {
+        use crate::core::{KeyformAxis, expand_keyform_runtime_slots};
+        let bytes = std::fs::read("assets/models/Hiyori/Hiyori.moc3").unwrap();
+        let bindings = Moc3KeyformBindings::parse(&bytes).unwrap();
+        let mut slots = Vec::new();
+        for amount in [0.0, 0.37, 0.5, 0.91, 1.0] {
+            let values: Vec<_> = bindings
+                .parameter_min_values()
+                .iter()
+                .zip(bindings.parameter_max_values())
+                .map(|(min, max)| min + (max - min) * amount)
+                .collect();
+            for band in 0..bindings.band_counts.len() {
+                let mut axes = Vec::new();
+                let mut stride = 1;
+                for &index in bindings.band_keyform_bindings(band as i32).unwrap() {
+                    let index = index as usize;
+                    let keys = bindings.binding_keys(index).unwrap();
+                    let interval = moc3_keyform_axis_interval(
+                        keys,
+                        values[bindings.binding_parameter_indices[index]],
+                    )
+                    .unwrap();
+                    axes.push(KeyformAxis::new(
+                        interval.left_index(),
+                        interval.t(),
+                        stride,
+                    ));
+                    stride *= keys.len();
+                }
+                bindings
+                    .keyform_slots_into(band as i32, stride, &values, &mut slots)
+                    .unwrap();
+                let expected = expand_keyform_runtime_slots(&axes);
+                assert_eq!(slots.len(), expected.len());
+                for (actual, expected) in slots.iter().zip(expected) {
+                    assert_eq!(actual.local_index, expected.flat_index());
+                    assert_eq!(actual.weight.to_bits(), expected.weight().to_bits());
+                }
+            }
+        }
+    }
 
     #[test]
     fn moc3_keys_snap_near_pivots_and_distinguish_outside_ranges() {

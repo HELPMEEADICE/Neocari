@@ -29,27 +29,11 @@ pub fn mask_wgsl_source() -> &'static str {
     include_str!("../shaders/mask.wgsl")
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub(super) struct Pipelines {
-    unmasked: [wgpu::RenderPipeline; 4],
-    masked: [wgpu::RenderPipeline; 4],
-    mask: wgpu::RenderPipeline,
-}
-
-impl Pipelines {
-    fn select(&self, mode: Moc3DrawableBlendMode, masked: bool) -> &wgpu::RenderPipeline {
-        let index = match mode {
-            Moc3DrawableBlendMode::Normal => 0,
-            Moc3DrawableBlendMode::Additive => 1,
-            Moc3DrawableBlendMode::Multiplicative => 2,
-            Moc3DrawableBlendMode::Screen => 3,
-        };
-        if masked {
-            &self.masked[index]
-        } else {
-            &self.unmasked[index]
-        }
-    }
+    material: [[std::sync::OnceLock<wgpu::RenderPipeline>; 4]; 2],
+    mask: std::sync::OnceLock<wgpu::RenderPipeline>,
+    group_mask: std::sync::OnceLock<wgpu::RenderPipeline>,
 }
 
 #[derive(Debug)]
@@ -77,35 +61,30 @@ impl PipelineResources {
         )
     }
 
-    fn create(&self, packed: bool) -> Pipelines {
-        let modes = [
-            Moc3DrawableBlendMode::Normal,
-            Moc3DrawableBlendMode::Additive,
-            Moc3DrawableBlendMode::Multiplicative,
-            Moc3DrawableBlendMode::Screen,
-        ];
-        let pipelines = |layout, shader| {
-            modes.map(|mode| {
-                create_textured_triangle_pipeline(
-                    &self.device,
-                    layout,
-                    shader,
-                    self.color_format,
-                    live2d_blend_state(mode),
-                    if packed {
-                        "live2d.packed.pipeline"
-                    } else {
-                        "live2d.pipeline"
-                    },
-                    packed,
-                )
-            })
+    fn create_material(
+        &self,
+        mode: Moc3DrawableBlendMode,
+        masked: bool,
+        packed: bool,
+    ) -> wgpu::RenderPipeline {
+        let (layout, shader) = if masked {
+            (&self.masked_pipeline_layout, &self.masked_shader)
+        } else {
+            (&self.pipeline_layout, &self.shader)
         };
-        Pipelines {
-            unmasked: pipelines(&self.pipeline_layout, &self.shader),
-            masked: pipelines(&self.masked_pipeline_layout, &self.masked_shader),
-            mask: self.create_mask(wgpu::TextureFormat::Rgba8Unorm, packed),
-        }
+        create_textured_triangle_pipeline(
+            &self.device,
+            layout,
+            shader,
+            self.color_format,
+            live2d_blend_state(mode),
+            if packed {
+                "live2d.packed.pipeline"
+            } else {
+                "live2d.pipeline"
+            },
+            packed,
+        )
     }
 }
 
@@ -317,14 +296,11 @@ impl WgpuLive2dRenderer {
             masked_shader,
             mask_shader,
         };
-        let packed_pipelines = pipeline_resources.create(true);
-
         Self {
             color_format,
             pipeline_resources,
-            legacy_pipelines: std::sync::OnceLock::new(),
-            packed_pipelines,
-            group_mask_pipelines: Default::default(),
+            pipelines: Default::default(),
+            model_pipelines: Default::default(),
             texture_bind_group_layout,
             transform_bind_group_layout,
             mask_params_bind_group_layout,
@@ -342,16 +318,11 @@ impl WgpuLive2dRenderer {
         &self,
         blend_mode: Moc3DrawableBlendMode,
     ) -> &wgpu::RenderPipeline {
-        self.legacy_pipelines().select(blend_mode, false)
-    }
-
-    fn legacy_pipelines(&self) -> &Pipelines {
-        self.legacy_pipelines
-            .get_or_init(|| self.pipeline_resources.create(false))
+        self.draw_pipeline(blend_mode, false, false)
     }
 
     pub fn mask_pipeline(&self) -> &wgpu::RenderPipeline {
-        &self.legacy_pipelines().mask
+        self.draw_mask_pipeline(false)
     }
 
     /// Pipeline for packed geometry plus a per-drawable instance material stream.
@@ -360,11 +331,11 @@ impl WgpuLive2dRenderer {
         mode: Moc3DrawableBlendMode,
         masked: bool,
     ) -> &wgpu::RenderPipeline {
-        self.packed_pipelines.select(mode, masked)
+        self.draw_pipeline(mode, masked, true)
     }
 
     pub fn packed_mask_pipeline(&self) -> &wgpu::RenderPipeline {
-        &self.packed_pipelines.mask
+        self.draw_mask_pipeline(true)
     }
 
     pub(super) fn draw_pipeline(
@@ -373,35 +344,41 @@ impl WgpuLive2dRenderer {
         masked: bool,
         packed: bool,
     ) -> &wgpu::RenderPipeline {
-        if packed {
-            self.packed_pipeline_for_blend_mode(mode, masked)
-        } else if masked {
-            self.masked_pipeline_for_blend_mode(mode)
-        } else {
-            self.pipeline_for_blend_mode(mode)
-        }
+        let mode_index = match mode {
+            Moc3DrawableBlendMode::Normal => 0,
+            Moc3DrawableBlendMode::Additive => 1,
+            Moc3DrawableBlendMode::Multiplicative => 2,
+            Moc3DrawableBlendMode::Screen => 3,
+        };
+        self.pipelines[usize::from(packed)].material[usize::from(masked)][mode_index].get_or_init(
+            || {
+                self.pipeline_resources
+                    .create_material(mode, masked, packed)
+            },
+        )
     }
 
     pub(super) fn draw_mask_pipeline(&self, packed: bool) -> &wgpu::RenderPipeline {
-        if packed {
-            &self.packed_pipelines.mask
-        } else {
-            &self.legacy_pipelines().mask
-        }
+        self.pipelines[usize::from(packed)].mask.get_or_init(|| {
+            self.pipeline_resources
+                .create_mask(wgpu::TextureFormat::Rgba8Unorm, packed)
+        })
     }
 
     pub(super) fn group_mask_pipeline(&self, packed: bool) -> &wgpu::RenderPipeline {
-        self.group_mask_pipelines[usize::from(packed)].get_or_init(|| {
-            self.pipeline_resources
-                .create_mask(wgpu::TextureFormat::R8Unorm, packed)
-        })
+        self.pipelines[usize::from(packed)]
+            .group_mask
+            .get_or_init(|| {
+                self.pipeline_resources
+                    .create_mask(wgpu::TextureFormat::R8Unorm, packed)
+            })
     }
 
     pub fn masked_pipeline_for_blend_mode(
         &self,
         blend_mode: Moc3DrawableBlendMode,
     ) -> &wgpu::RenderPipeline {
-        self.legacy_pipelines().select(blend_mode, true)
+        self.draw_pipeline(blend_mode, true, false)
     }
 
     pub fn texture_bind_group_layout(&self) -> &wgpu::BindGroupLayout {
@@ -598,6 +575,26 @@ impl WgpuLive2dRenderer {
             });
         }
 
+        let texture = self.allocate_rgba8_texture(device, width, height);
+        queue.write_texture(
+            texture.texture.as_image_copy(),
+            rgba,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(width * 4),
+                rows_per_image: Some(height),
+            },
+            texture.texture.size(),
+        );
+        Ok(texture)
+    }
+
+    pub(super) fn allocate_rgba8_texture(
+        &self,
+        device: &wgpu::Device,
+        width: u32,
+        height: u32,
+    ) -> WgpuTexture {
         let size = wgpu::Extent3d {
             width,
             height,
@@ -613,27 +610,16 @@ impl WgpuLive2dRenderer {
             usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
         });
-        queue.write_texture(
-            texture.as_image_copy(),
-            rgba,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(width * 4),
-                rows_per_image: Some(height),
-            },
-            size,
-        );
-
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         let bind_group = self.create_texture_bind_group(device, &view);
 
-        Ok(WgpuTexture {
+        WgpuTexture {
             texture,
             view,
             bind_group,
             width,
             height,
-        })
+        }
     }
 
     pub fn create_mask_render_target(

@@ -444,39 +444,90 @@ impl Moc3Deformers {
         })
     }
 
+    #[cfg(test)]
     pub(super) fn compose(
         &self,
         bindings: &Moc3KeyformBindings,
         parameter_values: &[f32],
     ) -> Option<ComposedDeformers> {
-        let count = self.deformer_kinds.len();
-        let mut composed: Vec<Option<ComposedDeformer>> = vec![None; count];
+        let mut composed = ComposedDeformers::default();
+        self.compose_into(
+            bindings,
+            parameter_values,
+            None,
+            &mut composed,
+            &mut Vec::new(),
+        )?;
+        Some(composed)
+    }
+
+    pub(super) fn compose_into(
+        &self,
+        bindings: &Moc3KeyformBindings,
+        parameter_values: &[f32],
+        previous: Option<&[u32]>,
+        output: &mut ComposedDeformers,
+        slots: &mut Vec<Moc3KeyformSlot>,
+    ) -> Option<()> {
+        output
+            .deformers
+            .resize_with(self.deformer_kinds.len(), || None);
+        output.changed.resize(self.deformer_kinds.len(), true);
         for &idx in &self.composition_order {
             let parent = *self.parent_deformer_indices.get(idx)?;
             let specific = usize::try_from(*self.specific_indices.get(idx)?).ok()?;
-            let composed_deformer = match *self.deformer_kinds.get(idx)? {
+            use super::blend_shapes::BlendTarget;
+            let kind = *self.deformer_kinds.get(idx)?;
+            let (band, target) = match kind {
+                Moc3DeformerKind::Warp => (
+                    *self.warp_keyform_binding_band_indices.get(specific)?,
+                    BlendTarget::Warp(specific),
+                ),
+                Moc3DeformerKind::Rotation => (
+                    *self.rotation_keyform_binding_band_indices.get(specific)?,
+                    BlendTarget::Rotation(specific),
+                ),
+            };
+            let dirty = output.deformers.get(idx)?.is_none()
+                || output.parent_changed(parent)
+                || bindings.pose_changed(band, target, parameter_values, previous);
+            output.changed[idx] = dirty;
+            if !dirty {
+                continue;
+            }
+            let composed = &mut output.deformers;
+            let composed_deformer = match kind {
                 Moc3DeformerKind::Warp => {
-                    let slots = self.warp_keyform_slots(specific, bindings, parameter_values)?;
-                    let mut grid = self.interpolated_warp_grid(specific, &slots)?;
+                    let count = usize::try_from(*self.warp_keyform_counts.get(specific)?).ok()?;
+                    bindings.keyform_slots_into(band, count, parameter_values, slots)?;
+                    bindings
+                        .blend_shapes
+                        .append_warp_slots(specific, parameter_values, slots)?;
+                    let mut grid = match composed.get_mut(idx)?.take() {
+                        Some(ComposedDeformer::Warp(warp)) => warp.grid,
+                        _ => Vec::new(),
+                    };
+                    self.interpolate_warp_grid_into(specific, slots, &mut grid)?;
                     let cols = usize::try_from(*self.warp_cols.get(specific)?).ok()?;
                     let rows = usize::try_from(*self.warp_rows.get(specific)?).ok()?;
-                    for point in &mut grid {
-                        *point = apply_composed_parent(&composed, parent, *point)?;
+                    if parent >= 0 && !grid.is_empty() {
+                        composed
+                            .get(parent as usize)?
+                            .as_ref()?
+                            .transform()
+                            .apply_to_vertices(&mut grid)?;
                     }
-                    let scale_accum = parent_scale_accum(&composed, parent);
-                    let opacity = self.interpolated_warp_opacity(specific, &slots)?;
-                    let opacity_accum = opacity * parent_opacity_accum(&composed, parent);
+                    let scale_accum = parent_scale_accum(composed, parent);
+                    let opacity = self.interpolated_warp_opacity(specific, slots)?;
+                    let opacity_accum = opacity * parent_opacity_accum(composed, parent);
                     let (multiply_color, screen_color) = compose_colors(
-                        self.interpolated_warp_colors(specific, &slots)?,
-                        parent_colors(&composed, parent),
+                        self.interpolated_warp_colors(specific, slots)?,
+                        parent_colors(composed, parent),
                     );
                     ComposedDeformer::Warp(ComposedWarp {
                         enabled: self.enabled[idx]
-                            && parent_is_enabled(&composed, parent)
-                            && bindings.band_is_in_range(
-                                self.warp_keyform_binding_band_indices[specific],
-                                parameter_values,
-                            )?
+                            && parent_is_enabled(composed, parent)
+                            && bindings.band_is_in_range(band, parameter_values)?
                             && bindings
                                 .blend_shapes
                                 .warp_is_in_range(specific, parameter_values)?,
@@ -491,12 +542,18 @@ impl Moc3Deformers {
                     })
                 }
                 Moc3DeformerKind::Rotation => {
-                    let slots =
-                        self.rotation_keyform_slots(specific, bindings, parameter_values)?;
-                    let rotation = self.interpolated_rotation(specific, &slots)?;
-                    let origin = apply_composed_parent(&composed, parent, rotation.translation)?;
+                    let count =
+                        usize::try_from(*self.rotation_keyform_counts.get(specific)?).ok()?;
+                    bindings.keyform_slots_into(band, count, parameter_values, slots)?;
+                    bindings.blend_shapes.append_rotation_slots(
+                        specific,
+                        parameter_values,
+                        slots,
+                    )?;
+                    let rotation = self.interpolated_rotation(specific, slots)?;
+                    let origin = apply_composed_parent(composed, parent, rotation.translation)?;
                     let (angle_degrees, flip_x, flip_y) = compose_rotation_axes(
-                        &composed,
+                        composed,
                         parent,
                         origin,
                         rotation.translation,
@@ -504,20 +561,17 @@ impl Moc3Deformers {
                         rotation.flip_x,
                         rotation.flip_y,
                     )?;
-                    let scale_accum = parent_scale_accum(&composed, parent);
-                    let opacity = self.interpolated_rotation_opacity(specific, &slots)?;
-                    let opacity_accum = opacity * parent_opacity_accum(&composed, parent);
+                    let scale_accum = parent_scale_accum(composed, parent);
+                    let opacity = self.interpolated_rotation_opacity(specific, slots)?;
+                    let opacity_accum = opacity * parent_opacity_accum(composed, parent);
                     let (multiply_color, screen_color) = compose_colors(
-                        self.interpolated_rotation_colors(specific, &slots)?,
-                        parent_colors(&composed, parent),
+                        self.interpolated_rotation_colors(specific, slots)?,
+                        parent_colors(composed, parent),
                     );
                     ComposedDeformer::Rotation(ComposedRotation {
                         enabled: self.enabled[idx]
-                            && parent_is_enabled(&composed, parent)
-                            && bindings.band_is_in_range(
-                                self.rotation_keyform_binding_band_indices[specific],
-                                parameter_values,
-                            )?
+                            && parent_is_enabled(composed, parent)
+                            && bindings.band_is_in_range(band, parameter_values)?
                             && bindings
                                 .blend_shapes
                                 .rotation_is_in_range(specific, parameter_values)?,
@@ -536,62 +590,19 @@ impl Moc3Deformers {
             *composed.get_mut(idx)? = Some(composed_deformer);
         }
 
-        Some(ComposedDeformers::new(
-            composed.into_iter().collect::<Option<Vec<_>>>()?,
-        ))
+        Some(())
     }
 
-    fn warp_keyform_slots(
-        &self,
-        warp_index: usize,
-        bindings: &Moc3KeyformBindings,
-        parameter_values: &[f32],
-    ) -> Option<Vec<Moc3KeyformSlot>> {
-        let keyform_count = usize::try_from(*self.warp_keyform_counts.get(warp_index)?).ok()?;
-        let mut slots = bindings.keyform_slots(
-            *self.warp_keyform_binding_band_indices.get(warp_index)?,
-            keyform_count,
-            parameter_values,
-        )?;
-        slots.extend(
-            bindings
-                .blend_shapes
-                .warp_slots(warp_index, parameter_values)?,
-        );
-        Some(slots)
-    }
-
-    fn rotation_keyform_slots(
-        &self,
-        rotation_index: usize,
-        bindings: &Moc3KeyformBindings,
-        parameter_values: &[f32],
-    ) -> Option<Vec<Moc3KeyformSlot>> {
-        let keyform_count =
-            usize::try_from(*self.rotation_keyform_counts.get(rotation_index)?).ok()?;
-        let mut slots = bindings.keyform_slots(
-            *self
-                .rotation_keyform_binding_band_indices
-                .get(rotation_index)?,
-            keyform_count,
-            parameter_values,
-        )?;
-        slots.extend(
-            bindings
-                .blend_shapes
-                .rotation_slots(rotation_index, parameter_values)?,
-        );
-        Some(slots)
-    }
-
-    fn interpolated_warp_grid(
+    fn interpolate_warp_grid_into(
         &self,
         warp_index: usize,
         slots: &[Moc3KeyformSlot],
-    ) -> Option<Vec<Vector2>> {
+        grid: &mut Vec<Vector2>,
+    ) -> Option<()> {
         let begin = usize::try_from(*self.warp_keyform_begin_indices.get(warp_index)?).ok()?;
         let vertex_count = usize::try_from(*self.warp_vertex_counts.get(warp_index)?).ok()?;
-        let mut grid = vec![Vector2::default(); vertex_count];
+        grid.clear();
+        grid.resize(vertex_count, Vector2::default());
 
         for slot in slots {
             let keyform_index = slot.index(begin)?;
@@ -607,7 +618,7 @@ impl Moc3Deformers {
             }
         }
 
-        Some(grid)
+        Some(())
     }
 
     fn interpolated_rotation(

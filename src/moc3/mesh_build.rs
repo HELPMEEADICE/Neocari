@@ -1,14 +1,16 @@
 use crate::core::Vector2;
 
 use super::{
-    Moc3ArtMeshKeyformInfo, Moc3ArtMeshKeyforms, Moc3ArtMeshes, Moc3Deformers, Moc3DrawableMesh,
-    Moc3Ids, Moc3KeyformBindings, Moc3OffscreenInfo, build_moc3_drawable_mesh,
+    Moc3ArtMeshKeyforms, Moc3ArtMeshes, Moc3Deformers, Moc3DrawableMesh, Moc3Ids,
+    Moc3KeyformBindings, Moc3MeshBinding, Moc3OffscreenInfo, build_moc3_drawable_mesh,
     compose::ComposedDeformers, keyform_bindings::Moc3KeyformSlot,
 };
 
 #[derive(Debug, Default, Clone)]
 pub(crate) struct Moc3MeshUpdateScratch {
     positions: Vec<Vector2>,
+    pub(crate) slots: Vec<Moc3KeyformSlot>,
+    composed: ComposedDeformers,
 }
 
 pub fn build_moc3_drawable_meshes_for_default_pose(
@@ -33,17 +35,52 @@ pub fn build_moc3_drawable_meshes_with_parameters(
     bindings: &Moc3KeyformBindings,
     parameter_values: &[f32],
 ) -> Option<Vec<Moc3DrawableMesh>> {
-    let composed = deformers.compose(bindings, parameter_values)?;
+    build_moc3_drawable_poses(
+        art_meshes,
+        art_mesh_keyforms,
+        deformers,
+        bindings,
+        parameter_values,
+        &mut Moc3MeshUpdateScratch::default(),
+    )
+}
+
+pub(crate) fn build_moc3_drawable_poses(
+    art_meshes: &Moc3ArtMeshes,
+    art_mesh_keyforms: &Moc3ArtMeshKeyforms,
+    deformers: &Moc3Deformers,
+    bindings: &Moc3KeyformBindings,
+    parameter_values: &[f32],
+    scratch: &mut Moc3MeshUpdateScratch,
+) -> Option<Vec<Moc3DrawableMesh>> {
+    deformers.compose_into(
+        bindings,
+        parameter_values,
+        None,
+        &mut scratch.composed,
+        &mut scratch.slots,
+    )?;
     let mut meshes = Vec::with_capacity(art_meshes.meshes().len());
-    for art_mesh_index in 0..art_meshes.meshes().len() {
-        meshes.push(build_moc3_drawable_mesh_for_pose(
+    for index in 0..art_meshes.meshes().len() {
+        let binding = art_meshes.mesh_binding(index)?;
+        let count = art_mesh_keyforms.art_mesh_keyforms(index)?.len();
+        bindings.keyform_slots_into(binding.band, count, parameter_values, &mut scratch.slots)?;
+        let mut mesh = build_moc3_drawable_mesh(
             art_meshes,
             art_mesh_keyforms,
-            &composed,
+            index,
+            scratch.slots.first()?.local_index,
+        )?;
+        apply_drawable_pose(
+            &mut mesh,
+            scratch,
+            binding,
+            art_mesh_keyforms,
             bindings,
             parameter_values,
-            art_mesh_index,
-        )?);
+            index,
+        )?;
+        meshes.push(mesh);
     }
 
     Some(meshes)
@@ -117,287 +154,123 @@ pub fn build_moc3_drawable_meshes_with_parameters_offscreen_and_part_opacities(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn update_moc3_drawable_meshes_with_parameters_offscreen_and_part_opacities(
+pub(crate) fn update_moc3_drawable_poses(
     meshes: &mut [Moc3DrawableMesh],
     scratch: &mut Moc3MeshUpdateScratch,
-    art_meshes: &Moc3ArtMeshes,
-    art_mesh_keyforms: &Moc3ArtMeshKeyforms,
+    mesh_bindings: &mut [Moc3MeshBinding],
+    keyforms: &Moc3ArtMeshKeyforms,
     deformers: &Moc3Deformers,
     bindings: &Moc3KeyformBindings,
-    _ids: &Moc3Ids,
-    _offscreen: &Moc3OffscreenInfo,
     parameter_values: &[f32],
-    drawable_part_opacities: &[f32],
+    previous: Option<&[u32]>,
 ) -> Option<()> {
-    if meshes.len() != art_meshes.meshes().len() {
+    if meshes.len() != mesh_bindings.len() {
         return None;
     }
-
-    let composed = deformers.compose(bindings, parameter_values)?;
-    for (art_mesh_index, mesh) in meshes.iter_mut().enumerate() {
-        update_moc3_drawable_mesh_for_pose(
-            mesh,
-            scratch,
-            art_meshes,
-            art_mesh_keyforms,
-            &composed,
-            bindings,
-            parameter_values,
-            art_mesh_index,
-        )?;
-    }
-
-    for (drawable_index, part_opacity) in drawable_part_opacities.iter().copied().enumerate() {
-        let mesh = meshes.get_mut(drawable_index)?;
-        mesh.set_opacity(mesh.opacity() * part_opacity);
-    }
-
-    Some(())
-}
-
-fn build_moc3_drawable_mesh_for_pose(
-    art_meshes: &Moc3ArtMeshes,
-    art_mesh_keyforms: &Moc3ArtMeshKeyforms,
-    composed: &ComposedDeformers,
-    bindings: &Moc3KeyformBindings,
-    parameter_values: &[f32],
-    art_mesh_index: usize,
-) -> Option<Moc3DrawableMesh> {
-    let keyform_count = art_mesh_keyforms.art_mesh_keyforms(art_mesh_index)?.len();
-    let mut slots = bindings.keyform_slots(
-        art_meshes.art_mesh_keyform_binding_band_index(art_mesh_index)?,
-        keyform_count,
+    deformers.compose_into(
+        bindings,
         parameter_values,
+        previous,
+        &mut scratch.composed,
+        &mut scratch.slots,
     )?;
-    let base_local_keyform_index = slots.first()?.local_index;
-    let mut mesh = build_moc3_drawable_mesh(
-        art_meshes,
-        art_mesh_keyforms,
-        art_mesh_index,
-        base_local_keyform_index,
-    )?;
-    slots.extend(
-        bindings
-            .blend_shapes
-            .mesh_slots(art_mesh_index, parameter_values)?,
-    );
-    let parent_deformer_index = art_meshes.art_mesh_parent_deformer_index(art_mesh_index)?;
-    let enabled = art_meshes.art_mesh_is_enabled(art_mesh_index)?
-        && composed.deformer_is_enabled(parent_deformer_index)
-        && bindings.band_is_in_range(
-            art_meshes.art_mesh_keyform_binding_band_index(art_mesh_index)?,
-            parameter_values,
-        )?
-        && bindings
-            .blend_shapes
-            .mesh_is_in_range(art_mesh_index, parameter_values)?;
-    let opacity = interpolate_art_mesh_opacity(art_mesh_keyforms, art_mesh_index, &slots)?
-        .clamp(0.0, 1.0)
-        * composed.deformer_opacity(parent_deformer_index);
-    let draw_order = interpolate_art_mesh_draw_order(art_mesh_keyforms, art_mesh_index, &slots)?;
-    let multiply_color =
-        interpolate_art_mesh_color(art_mesh_keyforms, art_mesh_index, &slots, |k| {
-            k.multiply_color()
-        })?;
-    let screen_color =
-        interpolate_art_mesh_color(art_mesh_keyforms, art_mesh_index, &slots, |k| {
-            k.screen_color()
-        })?;
-    let (parent_multiply_color, parent_screen_color) =
-        composed.deformer_colors(parent_deformer_index);
-    let multiply_color = combine_multiply_color(multiply_color, parent_multiply_color);
-    let screen_color = combine_screen_color(screen_color, parent_screen_color);
-    let mut positions = interpolate_art_mesh_positions(art_mesh_keyforms, art_mesh_index, &slots)?;
-
-    composed.transform_vertices(parent_deformer_index, &mut positions)?;
-
-    for (vertex, position) in mesh.vertices_mut().iter_mut().zip(positions) {
-        vertex.set_position([position.x(), -position.y()]);
-    }
-    mesh.set_opacity(opacity);
-    mesh.set_draw_order(draw_order);
-    mesh.set_enabled(enabled);
-    mesh.set_multiply_color(multiply_color);
-    mesh.set_screen_color(screen_color);
-    Some(mesh)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn update_moc3_drawable_mesh_for_pose(
-    mesh: &mut Moc3DrawableMesh,
-    scratch: &mut Moc3MeshUpdateScratch,
-    art_meshes: &Moc3ArtMeshes,
-    art_mesh_keyforms: &Moc3ArtMeshKeyforms,
-    composed: &ComposedDeformers,
-    bindings: &Moc3KeyformBindings,
-    parameter_values: &[f32],
-    art_mesh_index: usize,
-) -> Option<()> {
-    let keyform_count = art_mesh_keyforms.art_mesh_keyforms(art_mesh_index)?.len();
-    let mut slots = bindings.keyform_slots(
-        art_meshes.art_mesh_keyform_binding_band_index(art_mesh_index)?,
-        keyform_count,
-        parameter_values,
-    )?;
-    slots.extend(
-        bindings
-            .blend_shapes
-            .mesh_slots(art_mesh_index, parameter_values)?,
-    );
-    let parent_deformer_index = art_meshes.art_mesh_parent_deformer_index(art_mesh_index)?;
-    let opacity = interpolate_art_mesh_opacity(art_mesh_keyforms, art_mesh_index, &slots)?
-        .clamp(0.0, 1.0)
-        * composed.deformer_opacity(parent_deformer_index);
-    let draw_order = interpolate_art_mesh_draw_order(art_mesh_keyforms, art_mesh_index, &slots)?;
-    let multiply_color =
-        interpolate_art_mesh_color(art_mesh_keyforms, art_mesh_index, &slots, |k| {
-            k.multiply_color()
-        })?;
-    let screen_color =
-        interpolate_art_mesh_color(art_mesh_keyforms, art_mesh_index, &slots, |k| {
-            k.screen_color()
-        })?;
-    let (parent_multiply_color, parent_screen_color) =
-        composed.deformer_colors(parent_deformer_index);
-    let multiply_color = combine_multiply_color(multiply_color, parent_multiply_color);
-    let screen_color = combine_screen_color(screen_color, parent_screen_color);
-    interpolate_art_mesh_positions_into(
-        art_mesh_keyforms,
-        art_mesh_index,
-        &slots,
-        &mut scratch.positions,
-    )?;
-    composed.transform_vertices(parent_deformer_index, &mut scratch.positions)?;
-
-    if mesh.vertices().len() != scratch.positions.len() {
-        return None;
-    }
-    for (vertex, position) in mesh.vertices_mut().iter_mut().zip(&scratch.positions) {
-        vertex.set_position([position.x(), -position.y()]);
-    }
-
-    mesh.set_opacity(opacity);
-    mesh.set_enabled(
-        art_meshes.art_mesh_is_enabled(art_mesh_index)?
-            && composed.deformer_is_enabled(parent_deformer_index)
-            && bindings.band_is_in_range(
-                art_meshes.art_mesh_keyform_binding_band_index(art_mesh_index)?,
+    for (index, (mesh, binding)) in meshes.iter_mut().zip(mesh_bindings).enumerate() {
+        if !binding.glued
+            && !scratch.composed.parent_changed(binding.parent)
+            && !bindings.pose_changed(
+                binding.band,
+                super::blend_shapes::BlendTarget::Mesh(index),
                 parameter_values,
-            )?
-            && bindings
-                .blend_shapes
-                .mesh_is_in_range(art_mesh_index, parameter_values)?,
-    );
-    mesh.set_draw_order(draw_order);
-    mesh.set_render_order(art_meshes.art_mesh_render_order(art_mesh_index)?);
-    mesh.set_multiply_color(multiply_color);
-    mesh.set_screen_color(screen_color);
-    Some(())
-}
-
-fn combine_multiply_color(local: [f32; 3], parent: [f32; 3]) -> [f32; 3] {
-    [
-        clamp01(local[0] * parent[0]),
-        clamp01(local[1] * parent[1]),
-        clamp01(local[2] * parent[2]),
-    ]
-}
-
-fn combine_screen_color(local: [f32; 3], parent: [f32; 3]) -> [f32; 3] {
-    [
-        clamp01(local[0] + parent[0]),
-        clamp01(local[1] + parent[1]),
-        clamp01(local[2] + parent[2]),
-    ]
-}
-
-fn clamp01(value: f32) -> f32 {
-    value.clamp(0.0, 1.0)
-}
-
-fn interpolate_art_mesh_color(
-    keyforms: &Moc3ArtMeshKeyforms,
-    art_mesh_index: usize,
-    slots: &[Moc3KeyformSlot],
-    channels: impl Fn(Moc3ArtMeshKeyformInfo) -> [f32; 3],
-) -> Option<[f32; 3]> {
-    let mut color = [0.0f32; 3];
-    for slot in slots {
-        // Cubism 4.2 has no color deltas; 5.0 stores per-keyform color indices.
-        if slot.global_index.is_some() && !keyforms.has_blend_shape_colors() {
+                previous,
+            )
+        {
+            mesh.set_render_order(binding.render_order);
             continue;
         }
-        let value = channels(keyforms.slot_keyform(art_mesh_index, *slot)?);
-        for (acc, channel) in color.iter_mut().zip(value) {
-            *acc += channel * slot.weight;
-        }
+        let count = keyforms.art_mesh_keyforms(index)?.len();
+        bindings.keyform_slots_into(binding.band, count, parameter_values, &mut scratch.slots)?;
+        apply_drawable_pose(
+            mesh,
+            scratch,
+            *binding,
+            keyforms,
+            bindings,
+            parameter_values,
+            index,
+        )?;
+        binding.opacity = mesh.opacity();
     }
-    Some(color.map(clamp01))
+    Some(())
 }
 
-fn interpolate_art_mesh_positions(
+fn apply_drawable_pose(
+    mesh: &mut Moc3DrawableMesh,
+    scratch: &mut Moc3MeshUpdateScratch,
+    binding: Moc3MeshBinding,
     keyforms: &Moc3ArtMeshKeyforms,
-    art_mesh_index: usize,
-    slots: &[Moc3KeyformSlot],
-) -> Option<Vec<Vector2>> {
-    let mut out = Vec::new();
-    interpolate_art_mesh_positions_into(keyforms, art_mesh_index, slots, &mut out)?;
-    Some(out)
-}
-
-fn interpolate_art_mesh_positions_into(
-    keyforms: &Moc3ArtMeshKeyforms,
-    art_mesh_index: usize,
-    slots: &[Moc3KeyformSlot],
-    out: &mut Vec<Vector2>,
+    bindings: &Moc3KeyformBindings,
+    values: &[f32],
+    index: usize,
 ) -> Option<()> {
-    let first = keyforms.slot_positions(art_mesh_index, *slots.first()?)?;
-    out.clear();
-    out.resize(first.len().checked_div(2)?, Vector2::default());
-
-    for slot in slots {
-        let positions = keyforms.slot_positions(art_mesh_index, *slot)?;
-        if positions.len() != first.len() || positions.len() % 2 != 0 {
+    let Moc3MeshUpdateScratch {
+        positions,
+        slots,
+        composed,
+    } = scratch;
+    bindings
+        .blend_shapes
+        .append_mesh_slots(index, values, slots)?;
+    let mut opacity = 0.0f32;
+    let mut draw_order = 0.0f32;
+    let mut multiply = [0.0f32; 3];
+    let mut screen = [0.0f32; 3];
+    positions.clear();
+    positions.resize(mesh.vertices().len(), Vector2::default());
+    for &slot in slots.iter() {
+        let key = keyforms.slot_keyform(index, slot)?;
+        opacity += key.opacity() * slot.weight;
+        draw_order += key.draw_order() * slot.weight;
+        // Cubism 4.2 has no blend shape color deltas.
+        if slot.global_index.is_none() || keyforms.has_blend_shape_colors() {
+            for channel in 0..3 {
+                multiply[channel] += key.multiply_color()[channel] * slot.weight;
+                screen[channel] += key.screen_color()[channel] * slot.weight;
+            }
+        }
+        let source = keyforms.positions_for_keyform(index, key)?;
+        let (pairs, remainder) = source.as_chunks::<2>();
+        if !remainder.is_empty() || pairs.len() != positions.len() {
             return None;
         }
-        for (target, position) in out.iter_mut().zip(positions.as_chunks::<2>().0.iter()) {
+        for (target, xy) in positions.iter_mut().zip(pairs) {
             *target = Vector2::new(
-                target.x() + position[0] * slot.weight,
-                target.y() + position[1] * slot.weight,
+                target.x() + xy[0] * slot.weight,
+                target.y() + xy[1] * slot.weight,
             );
         }
     }
-
-    Some(())
-}
-
-fn interpolate_art_mesh_opacity(
-    keyforms: &Moc3ArtMeshKeyforms,
-    art_mesh_index: usize,
-    slots: &[Moc3KeyformSlot],
-) -> Option<f32> {
-    interpolate_art_mesh_scalar(keyforms, art_mesh_index, slots, |keyform| keyform.opacity())
-}
-
-fn interpolate_art_mesh_draw_order(
-    keyforms: &Moc3ArtMeshKeyforms,
-    art_mesh_index: usize,
-    slots: &[Moc3KeyformSlot],
-) -> Option<f32> {
-    interpolate_art_mesh_scalar(keyforms, art_mesh_index, slots, |keyform| {
-        keyform.draw_order()
-    })
-}
-
-fn interpolate_art_mesh_scalar(
-    keyforms: &Moc3ArtMeshKeyforms,
-    art_mesh_index: usize,
-    slots: &[Moc3KeyformSlot],
-    value: impl Fn(Moc3ArtMeshKeyformInfo) -> f32,
-) -> Option<f32> {
-    let mut out = 0.0f32;
-    for slot in slots {
-        out += value(keyforms.slot_keyform(art_mesh_index, *slot)?) * slot.weight;
+    composed.transform_vertices(binding.parent, positions)?;
+    for (vertex, position) in mesh.vertices_mut().iter_mut().zip(positions) {
+        vertex.set_position([position.x(), -position.y()]);
     }
-    Some(out)
+
+    let (parent_multiply, parent_screen) = composed.deformer_colors(binding.parent);
+    for channel in 0..3 {
+        multiply[channel] =
+            (multiply[channel].clamp(0.0, 1.0) * parent_multiply[channel]).clamp(0.0, 1.0);
+        screen[channel] =
+            (screen[channel].clamp(0.0, 1.0) + parent_screen[channel]).clamp(0.0, 1.0);
+    }
+    mesh.set_enabled(
+        binding.enabled
+            && composed.deformer_is_enabled(binding.parent)
+            && bindings.band_is_in_range(binding.band, values)?
+            && bindings.blend_shapes.mesh_is_in_range(index, values)?,
+    );
+    mesh.set_opacity(opacity.clamp(0.0, 1.0) * composed.deformer_opacity(binding.parent));
+    mesh.set_draw_order(draw_order);
+    mesh.set_render_order(binding.render_order);
+    mesh.set_multiply_color(multiply);
+    mesh.set_screen_color(screen);
+    Some(())
 }

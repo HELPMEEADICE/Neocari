@@ -165,6 +165,8 @@ impl ExpressionPlayer {
 /// then drops finished expressions during [`tick`](Self::tick).
 pub struct ExpressionManager {
     players: Vec<ExpressionPlayer>,
+    // Group contributions by parameter id, retaining the first occurrence per player.
+    bindings: Vec<(usize, usize)>,
 }
 
 impl ExpressionManager {
@@ -179,6 +181,7 @@ impl ExpressionManager {
             player.start_fade_out();
         }
         self.players.push(ExpressionPlayer::new(expression));
+        self.rebuild_bindings();
     }
 
     /// Starts fading out every active expression.
@@ -194,6 +197,7 @@ impl ExpressionManager {
             player.tick(delta_seconds);
         }
 
+        let previous_count = self.players.len();
         let latest_is_fully_faded_in = self
             .players
             .last()
@@ -207,6 +211,9 @@ impl ExpressionManager {
         } else if self.players.len() <= 1 {
             self.players.retain(|player| !player.is_finished());
         }
+        if self.players.len() != previous_count {
+            self.rebuild_bindings();
+        }
     }
 
     /// Applies all active expressions to a runtime.
@@ -214,35 +221,69 @@ impl ExpressionManager {
     /// The manager combines additive, multiply, and overwrite blends before
     /// writing parameter values.
     pub fn apply(&self, runtime: &mut ModelRuntime) {
-        let mut values = expression_parameter_values(&self.players, runtime);
-        if values.is_empty() {
+        if self.bindings.is_empty() {
             return;
         }
 
-        let mut expression_weight = 0.0_f32;
-        for (expression_index, player) in self.players.iter().enumerate() {
-            let fade_weight = player.fade_weight();
-            calculate_expression_values(
-                runtime,
-                player,
-                expression_index,
-                fade_weight,
-                &mut values,
-            );
-            expression_weight += player.fade_in_weight();
-        }
-        expression_weight = expression_weight.min(1.0);
+        let expression_weight = self
+            .players
+            .iter()
+            .map(ExpressionPlayer::fade_in_weight)
+            .sum::<f32>()
+            .min(1.0);
+        let fade_weights: Vec<_> = self
+            .players
+            .iter()
+            .skip(1)
+            .map(ExpressionPlayer::fade_weight)
+            .collect();
+        let parameter = |(player, index): (usize, usize)| {
+            &self.players[player].expression().parameters()[index]
+        };
 
-        for value in values {
-            let target = (value.overwrite + value.additive) * value.multiply;
-            let Some(current) = runtime.parameter_value_by_index(value.parameter_index) else {
+        for group in self
+            .bindings
+            .chunk_by(|a, b| parameter(*a).id() == parameter(*b).id())
+        {
+            let Some(index) = runtime.parameter_index(parameter(group[0]).id()) else {
                 continue;
             };
-            runtime.set_parameter_by_index(
-                value.parameter_index,
-                current + (target - current) * expression_weight,
-            );
+            let Some(current) = runtime.parameter_value_by_index(index) else {
+                continue;
+            };
+            let defaults = (DEFAULT_ADDITIVE_VALUE, DEFAULT_MULTIPLY_VALUE, current);
+            let mut contributions = group.iter().copied().peekable();
+            let mut blend_for = |player_index| {
+                contributions
+                    .next_if(|&(player, _)| player == player_index)
+                    .map_or(defaults, |binding| {
+                        expression_blend_values(parameter(binding), current)
+                    })
+            };
+            let (mut additive, mut multiply, mut overwrite) = blend_for(0);
+            for (i, &weight) in fade_weights.iter().enumerate() {
+                let next = blend_for(i + 1);
+                additive = interpolate(additive, next.0, weight);
+                multiply = interpolate(multiply, next.1, weight);
+                overwrite = interpolate(overwrite, next.2, weight);
+            }
+            let target = (overwrite + additive) * multiply;
+            runtime.set_parameter_by_index(index, current + (target - current) * expression_weight);
         }
+    }
+
+    fn rebuild_bindings(&mut self) {
+        let players = &self.players;
+        self.bindings.clear();
+        for (i, player) in players.iter().enumerate() {
+            self.bindings
+                .extend((0..player.expression().parameters().len()).map(|j| (i, j)));
+        }
+        let id = |(i, j): (usize, usize)| players[i].expression().parameters()[j].id();
+        self.bindings
+            .sort_unstable_by(|a, b| id(*a).cmp(id(*b)).then_with(|| a.cmp(b)));
+        self.bindings
+            .dedup_by(|a, b| a.0 == b.0 && id(*a) == id(*b));
     }
 
     /// Returns the number of expression players still being blended.
@@ -253,81 +294,6 @@ impl ExpressionManager {
     /// Returns whether there are no active expression players.
     pub fn is_empty(&self) -> bool {
         self.players.is_empty()
-    }
-}
-
-#[derive(Debug)]
-struct ExpressionParameterValue<'a> {
-    id: &'a str,
-    parameter_index: usize,
-    additive: f32,
-    multiply: f32,
-    overwrite: f32,
-}
-
-fn expression_parameter_values<'a>(
-    players: &'a [ExpressionPlayer],
-    runtime: &ModelRuntime,
-) -> Vec<ExpressionParameterValue<'a>> {
-    let mut values = Vec::new();
-    for parameter in players
-        .iter()
-        .flat_map(|player| player.expression().parameters())
-    {
-        if values
-            .iter()
-            .any(|value: &ExpressionParameterValue| value.id == parameter.id())
-        {
-            continue;
-        }
-        let Some(parameter_index) = runtime.parameter_index(parameter.id()) else {
-            continue;
-        };
-        let Some(overwrite) = runtime.parameter_value_by_index(parameter_index) else {
-            continue;
-        };
-        values.push(ExpressionParameterValue {
-            id: parameter.id(),
-            parameter_index,
-            additive: DEFAULT_ADDITIVE_VALUE,
-            multiply: DEFAULT_MULTIPLY_VALUE,
-            overwrite,
-        });
-    }
-    values
-}
-
-fn calculate_expression_values(
-    runtime: &ModelRuntime,
-    player: &ExpressionPlayer,
-    expression_index: usize,
-    fade_weight: f32,
-    values: &mut [ExpressionParameterValue<'_>],
-) {
-    for value in values {
-        let current = runtime
-            .parameter_value_by_index(value.parameter_index)
-            .unwrap_or(value.overwrite);
-        let parameter = player
-            .expression()
-            .parameters()
-            .iter()
-            .find(|parameter| parameter.id() == value.id);
-
-        let (new_additive, new_multiply, new_overwrite) = match parameter {
-            Some(parameter) => expression_blend_values(parameter, current),
-            None => (DEFAULT_ADDITIVE_VALUE, DEFAULT_MULTIPLY_VALUE, current),
-        };
-
-        if expression_index == 0 {
-            value.additive = new_additive;
-            value.multiply = new_multiply;
-            value.overwrite = new_overwrite;
-        } else {
-            value.additive = interpolate(value.additive, new_additive, fade_weight);
-            value.multiply = interpolate(value.multiply, new_multiply, fade_weight);
-            value.overwrite = interpolate(value.overwrite, new_overwrite, fade_weight);
-        }
     }
 }
 

@@ -3,7 +3,7 @@ use std::{collections::BTreeMap, error::Error, fmt, path::PathBuf, sync::Arc, ti
 use ab_glyph::{Font, FontArc, Glyph, ScaleFont, point};
 use neocari::{
     ExpressionManager, ModelRuntime, MotionPlayer,
-    assets::{DecodedTexture, load_model_runtime_without_textures},
+    assets::load_model_runtime_without_textures,
     core::Matrix44,
     expression::load_expression,
     moc3::{Moc3DrawableMesh, Moc3DrawableVertex, Moc3RenderPlan},
@@ -311,6 +311,7 @@ struct LoadedModel {
     dirty: bool,
     mesh_buffers: WgpuMeshBuffers,
     textures: Vec<WgpuTexture>,
+    clipping_plan: WgpuClippingPlan,
     clipping_resources: WgpuClippingResources,
     mask_target: WgpuMaskRenderTarget,
     composition: WgpuModelResources,
@@ -1099,17 +1100,8 @@ fn load_rendered_model(
         .model()
         .textures()
         .iter()
-        .map(|path| {
-            let texture = DecodedTexture::load(model_dir.join(path))?;
-            Ok(renderer.create_rgba8_texture(
-                device,
-                queue,
-                texture.width(),
-                texture.height(),
-                texture.rgba(),
-            )?)
-        })
-        .collect::<Result<Vec<_>, Box<dyn Error>>>()?;
+        .map(|path| renderer.load_png_texture(device, queue, model_dir.join(path)))
+        .collect::<Result<Vec<_>, _>>()?;
     let motion_groups = motion_paths_by_group(runtime, loaded.model_dir());
     let motions = motion_groups.values().flatten().cloned().collect();
     let expressions = expression_paths(runtime, loaded.model_dir());
@@ -1118,6 +1110,11 @@ fn load_rendered_model(
     let mut clipping_plan = WgpuClippingPlan::from_mesh_buffers(&mesh_buffers);
     clipping_plan.prepare_single_texture_masks(&mesh_buffers)?;
     let clipping_resources = renderer.create_clipping_resources(device, &clipping_plan)?;
+    let mask_size = if runtime.meshes().iter().any(|mesh| !mesh.masks().is_empty()) {
+        MASK_TEXTURE_SIZE
+    } else {
+        1
+    };
     let runtime = loaded.into_runtime();
 
     let model = LoadedModel {
@@ -1133,8 +1130,9 @@ fn load_rendered_model(
         dirty: false,
         mesh_buffers,
         textures,
+        clipping_plan,
         clipping_resources,
-        mask_target: renderer.create_mask_render_target(device, MASK_TEXTURE_SIZE)?,
+        mask_target: renderer.create_mask_render_target(device, mask_size)?,
         composition: renderer.create_model_resources(device),
         transform: renderer.create_transform(
             device,
@@ -1145,34 +1143,38 @@ fn load_rendered_model(
     Ok(model)
 }
 
-fn rebuild_model_gpu(
-    renderer: &WgpuLive2dRenderer,
-    device: &wgpu::Device,
-    model: &mut LoadedModel,
-) -> Result<(), Box<dyn Error>> {
-    let mesh_buffers = WgpuMeshBuffers::from_drawables(device, model.runtime.meshes())
-        .ok_or(ExampleError("failed to create mesh buffers"))?;
-    model.mesh_buffers = mesh_buffers;
-    rebuild_model_clipping(renderer, device, model)?;
-    Ok(())
-}
-
 fn update_model_gpu(
     renderer: &WgpuLive2dRenderer,
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     model: &mut LoadedModel,
 ) -> Result<(), Box<dyn Error>> {
-    let update = match model
+    let regroup = match model
         .mesh_buffers
         .update_drawables(queue, model.runtime.meshes())
     {
-        Ok(update) => update,
-        Err(_) => return rebuild_model_gpu(renderer, device, model),
+        Ok(update) if !update.bounds_changed() && !update.visibility_changed() => return Ok(()),
+        Ok(update) => update.visibility_changed(),
+        Err(_) => {
+            model.mesh_buffers = WgpuMeshBuffers::from_drawables(device, model.runtime.meshes())
+                .ok_or(ExampleError("failed to create mesh buffers"))?;
+            true
+        }
     };
 
-    if update.bounds_changed() || update.visibility_changed() {
-        update_model_clipping(renderer, device, queue, model)?;
+    if regroup {
+        model.clipping_plan = WgpuClippingPlan::from_mesh_buffers(&model.mesh_buffers);
+    }
+    model
+        .clipping_plan
+        .prepare_single_texture_masks(&model.mesh_buffers)?;
+    if !renderer.update_clipping_resources(
+        queue,
+        &mut model.clipping_resources,
+        &model.clipping_plan,
+    )? {
+        model.clipping_resources =
+            renderer.create_clipping_resources(device, &model.clipping_plan)?;
     }
     Ok(())
 }
@@ -1217,33 +1219,6 @@ fn advance_model_frame(
         update_model_gpu(renderer, device, queue, model)?;
     }
     model.dirty = false;
-    Ok(())
-}
-
-fn rebuild_model_clipping(
-    renderer: &WgpuLive2dRenderer,
-    device: &wgpu::Device,
-    model: &mut LoadedModel,
-) -> Result<(), Box<dyn Error>> {
-    let mesh_buffers = &model.mesh_buffers;
-    let mut clipping_plan = WgpuClippingPlan::from_mesh_buffers(mesh_buffers);
-    clipping_plan.prepare_single_texture_masks(mesh_buffers)?;
-    model.clipping_resources = renderer.create_clipping_resources(device, &clipping_plan)?;
-    Ok(())
-}
-
-fn update_model_clipping(
-    renderer: &WgpuLive2dRenderer,
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    model: &mut LoadedModel,
-) -> Result<(), Box<dyn Error>> {
-    let mesh_buffers = &model.mesh_buffers;
-    let mut clipping_plan = WgpuClippingPlan::from_mesh_buffers(mesh_buffers);
-    clipping_plan.prepare_single_texture_masks(mesh_buffers)?;
-    if !renderer.update_clipping_resources(queue, &mut model.clipping_resources, &clipping_plan)? {
-        model.clipping_resources = renderer.create_clipping_resources(device, &clipping_plan)?;
-    }
     Ok(())
 }
 
@@ -1322,7 +1297,7 @@ fn create_label_quad(
         f64::from(height),
     )
     .ok_or(ExampleError("invalid label size"))?;
-    let buffers = WgpuMeshBuffers::from_drawables(device, &[mesh])
+    let buffers = WgpuMeshBuffers::from_static_drawables(device, &[mesh])
         .ok_or(ExampleError("failed to create label buffers"))?;
 
     Ok(LabelQuad { buffers, texture })
@@ -1406,7 +1381,7 @@ fn create_fps_label_quad(
     let x = (f64::from(surface_size.width) - f64::from(width) - 16.0).max(16.0);
     let mesh = textured_quad_mesh(surface_size, x, 16.0, f64::from(width), f64::from(height))
         .ok_or(ExampleError("invalid fps label size"))?;
-    let buffers = WgpuMeshBuffers::from_drawables(device, &[mesh])
+    let buffers = WgpuMeshBuffers::from_static_drawables(device, &[mesh])
         .ok_or(ExampleError("failed to create fps label buffers"))?;
 
     Ok(LabelQuad { buffers, texture })
@@ -1431,7 +1406,7 @@ fn create_text_label_quad(
         f64::from(height),
     )
     .ok_or(ExampleError("invalid label size"))?;
-    let buffers = WgpuMeshBuffers::from_drawables(device, &[mesh])
+    let buffers = WgpuMeshBuffers::from_static_drawables(device, &[mesh])
         .ok_or(ExampleError("failed to create label buffers"))?;
 
     Ok(LabelQuad { buffers, texture })
@@ -1589,7 +1564,7 @@ fn create_rect_quad_buffers(
 ) -> Result<WgpuMeshBuffers, Box<dyn Error>> {
     let mesh = textured_quad_mesh(surface_size, x, y, width, height)
         .ok_or(ExampleError("invalid rectangle size"))?;
-    WgpuMeshBuffers::from_drawables(device, &[mesh])
+    WgpuMeshBuffers::from_static_drawables(device, &[mesh])
         .ok_or_else(|| Box::new(ExampleError("failed to create rectangle buffers")).into())
 }
 

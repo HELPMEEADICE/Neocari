@@ -115,6 +115,11 @@ must follow that tree: flattening its meshes changes the result for models such
 as Ren. The existing `draw_with_*` methods remain useful for flat drawable lists
 and UI overlays.
 
+For GPU-only textures, load the runtime with `load_model_runtime_without_textures`
+or `load_moc2_runtime_without_textures`, then pass each atlas path to
+`WgpuLive2dRenderer::load_png_texture`. It streams noninterlaced RGBA8 PNG rows
+into the upload buffer and preserves the original pixels and dimensions.
+
 After updating mesh buffers and clipping resources, build the current render
 plan and pass it in a `WgpuModelFrame` to `encode_model`, with a
 `WgpuModelTarget` describing the output view, dimensions, and load operation.

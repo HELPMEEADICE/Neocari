@@ -588,6 +588,32 @@ fn expression_manager_fades_out_previous_expression_when_playing_next() {
 }
 
 #[test]
+fn expression_crossfade_preserves_first_duplicate_and_missing_parameters() {
+    let mut model =
+        neocari::assets::load_model_runtime_without_textures("assets/models/Haru/Haru.model3.json")
+            .unwrap();
+    let runtime = model.runtime_mut();
+    let mut manager = ExpressionManager::new();
+    for (i, parameters) in [
+        r#"[{"Id":"ParamAngleX","Value":12,"Blend":"Add"},{"Id":"ParamAngleX","Value":24,"Blend":"Add"}]"#,
+        r#"[{"Id":"ParamAngleY","Value":-8,"Blend":"Overwrite"},{"Id":"Unknown","Value":9}]"#,
+    ].iter().enumerate() {
+        let expression = Expression3::from_json_str(&format!(r#"{{"Type":"Live2D Expression","Parameters":{parameters}}}"#)).unwrap();
+        manager.play(expression);
+        manager.tick(if i == 0 { 1.0 } else { 0.5 });
+        runtime.reset_parameters();
+        manager.apply(runtime);
+        assert_close(runtime.parameter_value("ParamAngleX").unwrap(), if i == 0 { 12.0 } else { 6.0 });
+    }
+    assert_close(runtime.parameter_value("ParamAngleY").unwrap(), -4.0);
+    manager.tick(0.5);
+    runtime.reset_parameters();
+    manager.apply(runtime);
+    assert_close(runtime.parameter_value("ParamAngleX").unwrap(), 0.0);
+    assert_close(runtime.parameter_value("ParamAngleY").unwrap(), -8.0);
+}
+
+#[test]
 fn load_expression_reads_exp3_asset() {
     let expression = load_expression("assets/models/Haru/expressions/F01.exp3.json").unwrap();
 

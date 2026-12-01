@@ -117,11 +117,8 @@ pub struct Moc2Model {
 impl Moc2Model {
     /// Parses a `.moc` file and generates meshes in the default pose.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, Moc2Error> {
-        let scene = parse::parse_scene(bytes)?;
-        let mut runtime = Moc2Runtime::new(scene)
-            .ok_or(Moc2Error::InvalidData("failed to build drawable meshes"))?;
-        runtime
-            .update_meshes()
+        let scene = Moc2Scene::from_bytes(bytes)?;
+        let runtime = Moc2Runtime::new(scene)
             .ok_or(Moc2Error::InvalidData("failed to build drawable meshes"))?;
         let (scene, drawables) = runtime.into_scene_and_meshes();
         Ok(Self { scene, drawables })

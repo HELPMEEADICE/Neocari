@@ -41,6 +41,13 @@ pub(super) struct BlendShapes {
     limits: Vec<WeightLimit>,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum BlendTarget {
+    Mesh(usize),
+    Warp(usize),
+    Rotation(usize),
+}
+
 impl BlendShapes {
     pub(super) fn parse(bytes: &[u8]) -> Result<Self> {
         let header = Moc3Header::parse(bytes)?;
@@ -227,48 +234,96 @@ impl BlendShapes {
         })
     }
 
-    pub(super) fn mesh_slots(&self, index: usize, values: &[f32]) -> Option<Vec<Moc3KeyformSlot>> {
-        self.slots(
+    pub(super) fn depends_on_change(
+        &self,
+        target: BlendTarget,
+        changed: impl Fn(usize) -> bool,
+    ) -> bool {
+        let forms = match target {
+            BlendTarget::Mesh(i) => self.meshes.get(i),
+            BlendTarget::Warp(i) => self.warps.get(i),
+            BlendTarget::Rotation(i) => self.rotations.get(i),
+        };
+        forms.is_some_and(|indices| {
+            indices.iter().any(|&i| {
+                let form = &self.forms[i];
+                changed(self.parameters[form.parameter_map].parameter)
+                    || form
+                        .limits
+                        .iter()
+                        .any(|&limit| changed(self.limits[limit].parameter))
+            })
+        })
+    }
+
+    pub(super) fn append_mesh_slots(
+        &self,
+        index: usize,
+        values: &[f32],
+        slots: &mut Vec<Moc3KeyformSlot>,
+    ) -> Option<()> {
+        self.append_slots(
             self.meshes
                 .get(index)
                 .map(Vec::as_slice)
                 .unwrap_or_default(),
             values,
+            slots,
         )
     }
 
-    pub(super) fn warp_slots(&self, index: usize, values: &[f32]) -> Option<Vec<Moc3KeyformSlot>> {
-        self.slots(
-            self.warps.get(index).map(Vec::as_slice).unwrap_or_default(),
-            values,
-        )
-    }
-
-    pub(super) fn rotation_slots(
+    pub(super) fn append_warp_slots(
         &self,
         index: usize,
         values: &[f32],
-    ) -> Option<Vec<Moc3KeyformSlot>> {
-        self.slots(
+        slots: &mut Vec<Moc3KeyformSlot>,
+    ) -> Option<()> {
+        self.append_slots(
+            self.warps.get(index).map(Vec::as_slice).unwrap_or_default(),
+            values,
+            slots,
+        )
+    }
+
+    pub(super) fn append_rotation_slots(
+        &self,
+        index: usize,
+        values: &[f32],
+        slots: &mut Vec<Moc3KeyformSlot>,
+    ) -> Option<()> {
+        self.append_slots(
             self.rotations
                 .get(index)
                 .map(Vec::as_slice)
                 .unwrap_or_default(),
             values,
+            slots,
         )
     }
 
-    pub(super) fn part_slots(&self, index: usize, values: &[f32]) -> Option<Vec<Moc3KeyformSlot>> {
-        self.slots(
+    pub(super) fn append_part_slots(
+        &self,
+        index: usize,
+        values: &[f32],
+        slots: &mut Vec<Moc3KeyformSlot>,
+    ) -> Option<()> {
+        self.append_slots(
             self.parts.get(index).map(Vec::as_slice).unwrap_or_default(),
             values,
+            slots,
         )
     }
 
-    pub(super) fn glue_slots(&self, index: usize, values: &[f32]) -> Option<Vec<Moc3KeyformSlot>> {
-        self.slots(
+    pub(super) fn append_glue_slots(
+        &self,
+        index: usize,
+        values: &[f32],
+        slots: &mut Vec<Moc3KeyformSlot>,
+    ) -> Option<()> {
+        self.append_slots(
             self.glues.get(index).map(Vec::as_slice).unwrap_or_default(),
             values,
+            slots,
         )
     }
 
@@ -309,8 +364,12 @@ impl BlendShapes {
         Some(true)
     }
 
-    fn slots(&self, forms: &[usize], values: &[f32]) -> Option<Vec<Moc3KeyformSlot>> {
-        let mut slots = Vec::new();
+    fn append_slots(
+        &self,
+        forms: &[usize],
+        values: &[f32],
+        slots: &mut Vec<Moc3KeyformSlot>,
+    ) -> Option<()> {
         for &index in forms {
             let form = self.forms.get(index)?;
             let parameter = self.parameters.get(form.parameter_map)?;
@@ -345,7 +404,7 @@ impl BlendShapes {
                 }
             }
         }
-        Some(slots)
+        Some(())
     }
 }
 
@@ -372,6 +431,20 @@ mod tests {
         Moc3ArtMeshInfo, Moc3ArtMeshKeyformInfo, Moc3ArtMeshKeyforms, Moc3ArtMeshes, Moc3Deformers,
         Moc3KeyformBindings, build_moc3_drawable_meshes_with_parameters,
     };
+
+    impl BlendShapes {
+        fn mesh_slots(&self, index: usize, values: &[f32]) -> Option<Vec<Moc3KeyformSlot>> {
+            let mut slots = Vec::new();
+            self.append_mesh_slots(index, values, &mut slots)?;
+            Some(slots)
+        }
+
+        fn warp_slots(&self, index: usize, values: &[f32]) -> Option<Vec<Moc3KeyformSlot>> {
+            let mut slots = Vec::new();
+            self.append_warp_slots(index, values, &mut slots)?;
+            Some(slots)
+        }
+    }
 
     fn write_word(bytes: &mut [u8], offset: usize, value: u32) {
         bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());

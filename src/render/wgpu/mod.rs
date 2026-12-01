@@ -10,6 +10,7 @@ mod clipping;
 mod draw;
 mod model;
 mod pipeline;
+mod png;
 mod texture;
 
 pub use crate::render::common::{
@@ -38,6 +39,7 @@ pub use pipeline::{
     live2d_blend_state, live2d_masked_wgsl_source, live2d_wgsl_source, mask_wgsl_source,
     preferred_surface_format, wgpu_mask_blend_state,
 };
+pub use png::WgpuTextureLoadError;
 pub use texture::{
     WgpuClipParams, WgpuMaskParams, WgpuTexture, WgpuTextureError, WgpuTransform,
     encode_wgpu_clip_params, encode_wgpu_mask_params, encode_wgpu_matrix,
@@ -47,9 +49,8 @@ pub use texture::{
 pub struct WgpuLive2dRenderer {
     color_format: wgpu::TextureFormat,
     pipeline_resources: pipeline::PipelineResources,
-    legacy_pipelines: std::sync::OnceLock<pipeline::Pipelines>,
-    packed_pipelines: pipeline::Pipelines,
-    group_mask_pipelines: [std::sync::OnceLock<wgpu::RenderPipeline>; 2],
+    pipelines: [pipeline::Pipelines; 2],
+    model_pipelines: std::sync::OnceLock<model::ModelPipelines>,
     texture_bind_group_layout: wgpu::BindGroupLayout,
     transform_bind_group_layout: wgpu::BindGroupLayout,
     mask_params_bind_group_layout: wgpu::BindGroupLayout,

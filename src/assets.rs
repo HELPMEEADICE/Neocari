@@ -18,7 +18,7 @@ use crate::{
     json::{Model3, Physics3, Pose3},
     moc2::{
         Moc2Error, Moc2Expression, Moc2Model, Moc2Motion, Moc2Physics, Moc2Pose, Moc2Runtime,
-        Moc2Settings,
+        Moc2Scene, Moc2Settings,
     },
     moc3::{
         Moc3ArtMeshKeyforms, Moc3ArtMeshes, Moc3CanvasInfo, Moc3Deformers, Moc3DrawOrderGroups,
@@ -466,10 +466,11 @@ fn load_moc2_runtime_impl(
             message: "model settings have no model file".to_owned(),
         })?;
     let moc_bytes = read_bytes(&model_dir.join(model_file.replace('\\', "/")))?;
-    let model = Moc2Model::from_bytes(&moc_bytes).map_err(AssetLoadError::Moc2)?;
+    let scene = Moc2Scene::from_bytes(&moc_bytes).map_err(AssetLoadError::Moc2)?;
     drop(moc_bytes);
-
-    let mut runtime = Moc2Runtime::new(model.into_scene()).ok_or(AssetLoadError::DrawableMeshes)?;
+    let mut runtime = Moc2Runtime::new(scene).ok_or(AssetLoadError::Moc2(
+        Moc2Error::InvalidData("failed to build drawable meshes"),
+    ))?;
 
     for parameter in settings.init_params() {
         runtime.set_parameter(parameter.id(), parameter.value());

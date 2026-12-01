@@ -11,40 +11,84 @@ use super::scene::{Moc2Affine, Moc2Deformer, Moc2DeformerKind, Moc2PivotSample, 
 /// Runtime state of one deformer.
 #[derive(Debug, Clone)]
 pub(crate) struct Moc2DeformerState {
-    pub(crate) interpolated_points: Vec<f32>,
-    pub(crate) transformed_points: Vec<f32>,
-    pub(crate) interpolated_affine: Moc2Affine,
-    pub(crate) transformed_affine: Option<Moc2Affine>,
+    transform: Transform,
     pub(crate) total_opacity: f32,
-    pub(crate) total_scale: f32,
-    pub(crate) available: bool,
-    pub(crate) outside: bool,
+    total_scale: f32,
+    available: bool,
+    outside: bool,
+    pub(crate) changed: bool,
+}
+
+#[derive(Debug, Clone)]
+enum Transform {
+    Warp {
+        grid: Vec<f32>,
+        x_cells: usize,
+        y_cells: usize,
+    },
+    Rotation {
+        x_axis: [f32; 2],
+        y_axis: [f32; 2],
+        origin: [f32; 2],
+    },
+}
+
+impl Transform {
+    fn rotation(affine: Moc2Affine, total_scale: f32) -> Self {
+        let (sin, cos) = affine.rotation_degrees.to_radians().sin_cos();
+        let scale_x = total_scale * if affine.reflect_x { -1.0 } else { 1.0 };
+        let scale_y = total_scale * if affine.reflect_y { -1.0 } else { 1.0 };
+        Self::Rotation {
+            x_axis: [cos * scale_x, sin * scale_x],
+            y_axis: [sin * scale_y, cos * scale_y],
+            origin: [affine.origin_x, affine.origin_y],
+        }
+    }
+
+    fn map(&self, point: [f32; 2]) -> Option<[f32; 2]> {
+        match self {
+            Self::Warp {
+                grid,
+                x_cells,
+                y_cells,
+            } => warp_map_point(point, grid, *x_cells, *y_cells),
+            Self::Rotation {
+                x_axis,
+                y_axis,
+                origin,
+            } => Some([
+                x_axis[0] * point[0] - y_axis[0] * point[1] + origin[0],
+                x_axis[1] * point[0] + y_axis[1] * point[1] + origin[1],
+            ]),
+        }
+    }
 }
 
 impl Moc2DeformerState {
     fn new(deformer: &Moc2Deformer) -> Self {
-        let grid_len = deformer.kind.grid_point_count() * 2;
-        let needs_transform = deformer.target.is_some();
+        let transform = match &deformer.kind {
+            Moc2DeformerKind::Warp {
+                x_cells, y_cells, ..
+            } => Transform::Warp {
+                grid: vec![0.0; deformer.kind.grid_point_count() * 2],
+                x_cells: *x_cells,
+                y_cells: *y_cells,
+            },
+            Moc2DeformerKind::Rotation { .. } => Transform::rotation(Moc2Affine::identity(), 1.0),
+        };
         Self {
-            interpolated_points: if grid_len == 0 {
-                Vec::new()
-            } else {
-                vec![0.0; grid_len]
-            },
-            transformed_points: if needs_transform && grid_len > 0 {
-                vec![0.0; grid_len]
-            } else {
-                Vec::new()
-            },
-            interpolated_affine: Moc2Affine::identity(),
-            transformed_affine: None,
+            transform,
             total_opacity: 1.0,
             total_scale: 1.0,
             available: true,
             outside: false,
+            changed: true,
         }
     }
 
+    pub(crate) fn map(&self, point: [f32; 2]) -> Option<[f32; 2]> {
+        self.transform.map(point)
+    }
     /// Returns whether the deformer can transform geometry this frame.
     pub(crate) fn is_available(&self) -> bool {
         self.available && !self.outside
@@ -64,99 +108,86 @@ pub(crate) fn evaluate(
     scene: &Moc2Scene,
     states: &mut [Moc2DeformerState],
     parameter_values: &[f32],
+    previous_parameters: Option<&[f32]>,
+    scratch: &mut [f32],
 ) -> Option<()> {
     if states.len() != scene.deformers.len() {
         return None;
     }
 
-    for index in 0..scene.deformers.len() {
-        let deformer = &scene.deformers[index];
+    for (index, deformer) in scene.deformers.iter().enumerate() {
+        let (parents, current) = states.split_at_mut(index);
+        let parent = match deformer.target {
+            Some(index) => Some(parents.get(index)?),
+            None => None,
+        };
+        let state = &mut current[0];
+        state.changed = parent.is_some_and(|parent| parent.changed)
+            || previous_parameters
+                .is_none_or(|previous| deformer.pivots.inputs_changed(previous, parameter_values));
+        if !state.changed {
+            continue;
+        }
         let sample = deformer.pivots.sample(parameter_values)?;
         let opacity = if deformer.opacities.is_empty() {
             1.0
         } else {
             sample.interpolate_float(&deformer.opacities)?
         };
-        let (parents, current) = states.split_at_mut(index);
-        let state = &mut current[0];
         state.outside = sample.is_outside();
+        state.available = parent.is_none_or(Moc2DeformerState::is_available);
+        state.total_opacity = parent.map_or(opacity, |parent| parent.total_opacity * opacity);
 
         match &deformer.kind {
             Moc2DeformerKind::Warp { points, .. } => {
-                sample.interpolate_points(points, &mut state.interpolated_points)?;
-                match deformer.target {
-                    None => {
-                        state.total_scale = 1.0;
-                        state.total_opacity = opacity;
-                        state.available = true;
-                    }
-                    Some(parent_index) => {
-                        let parent_state = parents.get(parent_index)?;
-                        let parent = scene.deformers.get(parent_index)?;
-                        state.total_scale = parent_state.total_scale;
-                        state.total_opacity = parent_state.total_opacity * opacity;
-                        if parent_state.is_available() {
-                            let interpolated = &state.interpolated_points;
-                            let transformed = &mut state.transformed_points;
-                            if transformed.len() != interpolated.len() {
-                                return None;
-                            }
-                            let (interpolated, _) = interpolated.as_chunks::<2>();
-                            let (transformed, _) = transformed.as_chunks_mut::<2>();
-                            for (source, target) in interpolated.iter().zip(transformed.iter_mut())
-                            {
-                                *target = transform_point(parent, parent_state, *source)?;
-                            }
-                            state.available = true;
-                        } else {
-                            state.available = false;
+                let Transform::Warp { grid, .. } = &mut state.transform else {
+                    return None;
+                };
+                state.total_scale = parent.map_or(1.0, |parent| parent.total_scale);
+                if let Some(parent) = parent {
+                    let local = scratch.get_mut(..grid.len())?;
+                    sample.interpolate_points(points, local)?;
+                    // Keep the last mapped grid while the parent is unavailable.
+                    // Nested rotations can still consult it for their direction.
+                    if state.available {
+                        for (dest, src) in grid
+                            .as_chunks_mut::<2>()
+                            .0
+                            .iter_mut()
+                            .zip(local.as_chunks::<2>().0)
+                        {
+                            *dest = parent.map(*src)?;
                         }
                     }
+                } else {
+                    sample.interpolate_points(points, grid)?;
                 }
             }
             Moc2DeformerKind::Rotation { affines } => {
-                let affine = interpolate_affine(&sample, affines)?;
-                state.interpolated_affine = affine;
-                match deformer.target {
-                    None => {
-                        state.transformed_affine = None;
-                        state.total_scale = affine.scale_x;
-                        state.total_opacity = opacity;
-                        state.available = true;
-                    }
-                    Some(parent_index) => {
-                        let parent_state = parents.get(parent_index)?;
-                        let parent = scene.deformers.get(parent_index)?;
-                        let origin = [affine.origin_x, affine.origin_y];
-                        let direction = [
-                            0.0,
-                            match parent.kind {
-                                Moc2DeformerKind::Rotation { .. } => -10.0,
-                                Moc2DeformerKind::Warp { .. } => -0.1,
-                            },
-                        ];
-                        let transformed_origin = transform_point(parent, parent_state, origin)?;
-                        let transformed_direction =
-                            direction_on_destination(parent, parent_state, origin, direction)?;
-                        let rotation_angle = angle_between(direction, transformed_direction);
-                        state.transformed_affine = Some(Moc2Affine {
-                            origin_x: transformed_origin[0],
-                            origin_y: transformed_origin[1],
-                            scale_x: affine.scale_x,
-                            scale_y: affine.scale_y,
-                            rotation_degrees: affine.rotation_degrees - rotation_angle.to_degrees(),
-                            reflect_x: affine.reflect_x,
-                            reflect_y: affine.reflect_y,
-                        });
-                        state.total_scale = parent_state.total_scale * affine.scale_x;
-                        state.total_opacity = parent_state.total_opacity * opacity;
-                        state.available = parent_state.is_available();
-                    }
+                let mut affine = interpolate_affine(&sample, affines)?;
+                state.total_scale = affine.scale_x;
+                if let Some(parent) = parent {
+                    let origin = [affine.origin_x, affine.origin_y];
+                    let direction = [
+                        0.0,
+                        match parent.transform {
+                            Transform::Rotation { .. } => -10.0,
+                            Transform::Warp { .. } => -0.1,
+                        },
+                    ];
+                    let transformed_origin = parent.map(origin)?;
+                    let transformed_direction =
+                        direction_on_destination(parent, origin, direction, transformed_origin)?;
+                    affine.origin_x = transformed_origin[0];
+                    affine.origin_y = transformed_origin[1];
+                    affine.rotation_degrees -=
+                        angle_between(direction, transformed_direction).to_degrees();
+                    state.total_scale = parent.total_scale * affine.scale_x;
                 }
+                state.transform = Transform::rotation(affine, state.total_scale);
             }
         }
     }
-
     Some(())
 }
 
@@ -183,51 +214,12 @@ fn interpolate_affine(sample: &Moc2PivotSample, affines: &[Moc2Affine]) -> Optio
     Some(affine)
 }
 
-/// Transforms a model-space point through one deformer state.
-pub(crate) fn transform_point(
-    deformer: &Moc2Deformer,
-    state: &Moc2DeformerState,
-    point: [f32; 2],
-) -> Option<[f32; 2]> {
-    match &deformer.kind {
-        Moc2DeformerKind::Warp {
-            x_cells, y_cells, ..
-        } => {
-            let grid = if state.transformed_points.is_empty() {
-                &state.interpolated_points
-            } else {
-                &state.transformed_points
-            };
-            warp_map_point(point, grid, *x_cells, *y_cells)
-        }
-        Moc2DeformerKind::Rotation { .. } => {
-            let affine = state
-                .transformed_affine
-                .as_ref()
-                .unwrap_or(&state.interpolated_affine);
-            Some(rotate_point(point, affine, state.total_scale))
-        }
-    }
-}
-
-fn rotate_point(point: [f32; 2], affine: &Moc2Affine, total_scale: f32) -> [f32; 2] {
-    let radians = affine.rotation_degrees.to_radians();
-    let (sin, cos) = radians.sin_cos();
-    let scale_x = total_scale * if affine.reflect_x { -1.0 } else { 1.0 };
-    let scale_y = total_scale * if affine.reflect_y { -1.0 } else { 1.0 };
-    [
-        cos * scale_x * point[0] - sin * scale_y * point[1] + affine.origin_x,
-        sin * scale_x * point[0] + cos * scale_y * point[1] + affine.origin_y,
-    ]
-}
-
 fn direction_on_destination(
-    deformer: &Moc2Deformer,
-    state: &Moc2DeformerState,
+    parent: &Moc2DeformerState,
     origin: [f32; 2],
     direction: [f32; 2],
+    transformed_origin: [f32; 2],
 ) -> Option<[f32; 2]> {
-    let transformed_origin = transform_point(deformer, state, origin)?;
     let mut step = 1.0f32;
 
     for _ in 0..10 {
@@ -236,7 +228,7 @@ fn direction_on_destination(
                 origin[0] + sign * step * direction[0],
                 origin[1] + sign * step * direction[1],
             ];
-            let mapped = transform_point(deformer, state, test)?;
+            let mapped = parent.map(test)?;
             let delta = [
                 (mapped[0] - transformed_origin[0]) * sign,
                 (mapped[1] - transformed_origin[1]) * sign,
@@ -276,15 +268,11 @@ pub(crate) fn warp_map_point(
     let row = x_cells;
     let col = y_cells;
     let row_stride = row + 1;
-    let grid_len = row_stride.checked_mul(col + 1)?.checked_mul(2)?;
-    if grid.len() < grid_len {
+    let grid = grid.as_chunks::<2>().0;
+    if grid.len() < row_stride.checked_mul(col + 1)? {
         return None;
     }
-
-    let at = |x: usize, y: usize| -> [f32; 2] {
-        let offset = (x + y * row_stride) * 2;
-        [grid[offset], grid[offset + 1]]
-    };
+    let at = |x: usize, y: usize| grid[x + y * row_stride];
 
     let normalized_x = point[0];
     let normalized_y = point[1];
@@ -292,187 +280,19 @@ pub(crate) fn warp_map_point(
     let grid_col = normalized_y * col as f32;
 
     if grid_row < 0.0 || grid_col < 0.0 || row as f32 <= grid_row || col as f32 <= grid_col {
-        let corner_00 = at(0, 0);
-        let corner_r0 = at(row, 0);
-        let corner_0c = at(0, col);
-        let corner_rc = at(row, col);
-
-        let diagonal = [corner_rc[0] - corner_00[0], corner_rc[1] - corner_00[1]];
-        let anti_diagonal = [corner_r0[0] - corner_0c[0], corner_r0[1] - corner_0c[1]];
-        let scale = [
-            (diagonal[0] + anti_diagonal[0]) * 0.5,
-            (diagonal[1] + anti_diagonal[1]) * 0.5,
-        ];
-        let skew = [
-            (diagonal[0] - anti_diagonal[0]) * 0.5,
-            (diagonal[1] - anti_diagonal[1]) * 0.5,
-        ];
-        let center = [
-            0.25 * (corner_00[0] + corner_r0[0] + corner_0c[0] + corner_rc[0])
-                - 0.5 * (scale[0] + skew[0]),
-            0.25 * (corner_00[1] + corner_r0[1] + corner_0c[1] + corner_rc[1])
-                - 0.5 * (scale[1] + skew[1]),
-        ];
-
-        if !(-2.0..3.0).contains(&normalized_x) || !(-2.0..3.0).contains(&normalized_y) {
-            return finite([
-                center[0] + normalized_x * scale[0] + normalized_y * skew[0],
-                center[1] + normalized_x * scale[1] + normalized_y * skew[1],
-            ]);
-        }
-
-        let cell = if normalized_x <= 0.0 {
-            if normalized_y <= 0.0 {
-                WarpCell {
-                    bary_u: 0.5 * (normalized_x + 2.0),
-                    bary_v: 0.5 * (normalized_y + 2.0),
-                    point_1: [center[0] - 2.0 * scale[0], center[1] - 2.0 * scale[1]],
-                    point_2: [center[0] - 2.0 * skew[0], center[1] - 2.0 * skew[1]],
-                    point_3: [
-                        center[0] - 2.0 * scale[0] - 2.0 * skew[0],
-                        center[1] - 2.0 * scale[1] - 2.0 * skew[1],
-                    ],
-                    corner: corner_00,
-                }
-            } else if normalized_y >= 1.0 {
-                WarpCell {
-                    bary_u: 0.5 * (normalized_x + 2.0),
-                    bary_v: 0.5 * (normalized_y - 1.0),
-                    point_1: [
-                        center[0] - 2.0 * scale[0] + 3.0 * skew[0],
-                        center[1] - 2.0 * scale[1] + 3.0 * skew[1],
-                    ],
-                    point_2: corner_0c,
-                    point_3: [
-                        center[0] - 2.0 * scale[0] + skew[0],
-                        center[1] - 2.0 * scale[1] + skew[1],
-                    ],
-                    corner: [center[0] + 3.0 * skew[0], center[1] + 3.0 * skew[1]],
-                }
-            } else {
-                let cell_y = clamp_cell(grid_col.floor() as isize, col);
-                let fraction_1 = cell_y as f32 / col as f32;
-                let fraction_2 = (cell_y + 1) as f32 / col as f32;
-                WarpCell {
-                    bary_u: 0.5 * (normalized_x + 2.0),
-                    bary_v: grid_col - cell_y as f32,
-                    point_1: [
-                        center[0] - 2.0 * scale[0] + fraction_2 * skew[0],
-                        center[1] - 2.0 * scale[1] + fraction_2 * skew[1],
-                    ],
-                    point_2: at(0, cell_y),
-                    point_3: [
-                        center[0] - 2.0 * scale[0] + fraction_1 * skew[0],
-                        center[1] - 2.0 * scale[1] + fraction_1 * skew[1],
-                    ],
-                    corner: at(0, cell_y + 1),
-                }
-            }
-        } else if normalized_x >= 1.0 {
-            if normalized_y <= 0.0 {
-                WarpCell {
-                    bary_u: 0.5 * (normalized_x - 1.0),
-                    bary_v: 0.5 * (normalized_y + 2.0),
-                    point_1: corner_r0,
-                    point_2: [
-                        center[0] + 3.0 * scale[0] - 2.0 * skew[0],
-                        center[1] + 3.0 * scale[1] - 2.0 * skew[1],
-                    ],
-                    point_3: [
-                        center[0] + scale[0] - 2.0 * skew[0],
-                        center[1] + scale[1] - 2.0 * skew[1],
-                    ],
-                    corner: [center[0] + 3.0 * scale[0], center[1] + 3.0 * scale[1]],
-                }
-            } else if normalized_y >= 1.0 {
-                WarpCell {
-                    bary_u: 0.5 * (normalized_x - 1.0),
-                    bary_v: 0.5 * (normalized_y - 1.0),
-                    point_1: [
-                        center[0] + scale[0] + 3.0 * skew[0],
-                        center[1] + scale[1] + 3.0 * skew[1],
-                    ],
-                    point_2: [
-                        center[0] + 3.0 * scale[0] + skew[0],
-                        center[1] + 3.0 * scale[1] + skew[1],
-                    ],
-                    point_3: corner_rc,
-                    corner: [
-                        center[0] + 3.0 * scale[0] + 3.0 * skew[0],
-                        center[1] + 3.0 * scale[1] + 3.0 * skew[1],
-                    ],
-                }
-            } else {
-                let cell_y = clamp_cell(grid_col.floor() as isize, col);
-                let fraction_1 = cell_y as f32 / col as f32;
-                let fraction_2 = (cell_y + 1) as f32 / col as f32;
-                WarpCell {
-                    bary_u: 0.5 * (normalized_x - 1.0),
-                    bary_v: grid_col - cell_y as f32,
-                    point_1: at(row, cell_y + 1),
-                    point_2: [
-                        center[0] + 3.0 * scale[0] + fraction_1 * skew[0],
-                        center[1] + 3.0 * scale[1] + fraction_1 * skew[1],
-                    ],
-                    point_3: at(row, cell_y),
-                    corner: [
-                        center[0] + 3.0 * scale[0] + fraction_2 * skew[0],
-                        center[1] + 3.0 * scale[1] + fraction_2 * skew[1],
-                    ],
-                }
-            }
-        } else if normalized_y <= 0.0 {
-            let cell_x = clamp_cell(grid_row.floor() as isize, row);
-            let fraction_1 = cell_x as f32 / row as f32;
-            let fraction_2 = (cell_x + 1) as f32 / row as f32;
-            WarpCell {
-                bary_u: grid_row - cell_x as f32,
-                bary_v: 0.5 * (normalized_y + 2.0),
-                point_1: at(cell_x, 0),
-                point_2: [
-                    center[0] + fraction_2 * scale[0] - 2.0 * skew[0],
-                    center[1] + fraction_2 * scale[1] - 2.0 * skew[1],
-                ],
-                point_3: [
-                    center[0] + fraction_1 * scale[0] - 2.0 * skew[0],
-                    center[1] + fraction_1 * scale[1] - 2.0 * skew[1],
-                ],
-                corner: at(cell_x + 1, 0),
-            }
-        } else {
-            let cell_x = clamp_cell(grid_row.floor() as isize, row);
-            let fraction_1 = cell_x as f32 / row as f32;
-            let fraction_2 = (cell_x + 1) as f32 / row as f32;
-            WarpCell {
-                bary_u: grid_row - cell_x as f32,
-                bary_v: 0.5 * (normalized_y - 1.0),
-                point_1: [
-                    center[0] + fraction_1 * scale[0] + 3.0 * skew[0],
-                    center[1] + fraction_1 * scale[1] + 3.0 * skew[1],
-                ],
-                point_2: at(cell_x + 1, col),
-                point_3: at(cell_x, col),
-                corner: [
-                    center[0] + fraction_2 * scale[0] + 3.0 * skew[0],
-                    center[1] + fraction_2 * scale[1] + 3.0 * skew[1],
-                ],
-            }
-        };
-
-        return finite(cell.evaluate());
+        return extrapolate_warp_point(at, row, col, point, grid_row, grid_col);
     }
 
-    let cell_x = grid_row.floor() as usize;
-    let cell_y = grid_col.floor() as usize;
+    let cell_x = grid_row as usize;
+    let cell_y = grid_col as usize;
     let fraction_x = grid_row - cell_x as f32;
     let fraction_y = grid_col - cell_y as f32;
 
-    let corner_00 = at(cell_x, cell_y);
     let corner_10 = at(cell_x + 1, cell_y);
     let corner_01 = at(cell_x, cell_y + 1);
-    let corner_11 = at(cell_x + 1, cell_y + 1);
 
     let output = if fraction_x + fraction_y < 1.0 {
+        let corner_00 = at(cell_x, cell_y);
         [
             corner_00[0] * (1.0 - fraction_x - fraction_y)
                 + corner_10[0] * fraction_x
@@ -482,6 +302,7 @@ pub(crate) fn warp_map_point(
                 + corner_01[1] * fraction_y,
         ]
     } else {
+        let corner_11 = at(cell_x + 1, cell_y + 1);
         [
             corner_11[0] * (fraction_x - 1.0 + fraction_y)
                 + corner_01[0] * (1.0 - fraction_x)
@@ -493,6 +314,184 @@ pub(crate) fn warp_map_point(
     };
 
     finite(output)
+}
+
+fn extrapolate_warp_point(
+    at: impl Fn(usize, usize) -> [f32; 2],
+    row: usize,
+    col: usize,
+    [normalized_x, normalized_y]: [f32; 2],
+    grid_row: f32,
+    grid_col: f32,
+) -> Option<[f32; 2]> {
+    let corner_00 = at(0, 0);
+    let corner_r0 = at(row, 0);
+    let corner_0c = at(0, col);
+    let corner_rc = at(row, col);
+
+    let diagonal = [corner_rc[0] - corner_00[0], corner_rc[1] - corner_00[1]];
+    let anti_diagonal = [corner_r0[0] - corner_0c[0], corner_r0[1] - corner_0c[1]];
+    let scale = [
+        (diagonal[0] + anti_diagonal[0]) * 0.5,
+        (diagonal[1] + anti_diagonal[1]) * 0.5,
+    ];
+    let skew = [
+        (diagonal[0] - anti_diagonal[0]) * 0.5,
+        (diagonal[1] - anti_diagonal[1]) * 0.5,
+    ];
+    let center = [
+        0.25 * (corner_00[0] + corner_r0[0] + corner_0c[0] + corner_rc[0])
+            - 0.5 * (scale[0] + skew[0]),
+        0.25 * (corner_00[1] + corner_r0[1] + corner_0c[1] + corner_rc[1])
+            - 0.5 * (scale[1] + skew[1]),
+    ];
+
+    if !(-2.0..3.0).contains(&normalized_x) || !(-2.0..3.0).contains(&normalized_y) {
+        return finite([
+            center[0] + normalized_x * scale[0] + normalized_y * skew[0],
+            center[1] + normalized_x * scale[1] + normalized_y * skew[1],
+        ]);
+    }
+
+    let cell = if normalized_x <= 0.0 {
+        if normalized_y <= 0.0 {
+            WarpCell {
+                bary_u: 0.5 * (normalized_x + 2.0),
+                bary_v: 0.5 * (normalized_y + 2.0),
+                point_1: [center[0] - 2.0 * scale[0], center[1] - 2.0 * scale[1]],
+                point_2: [center[0] - 2.0 * skew[0], center[1] - 2.0 * skew[1]],
+                point_3: [
+                    center[0] - 2.0 * scale[0] - 2.0 * skew[0],
+                    center[1] - 2.0 * scale[1] - 2.0 * skew[1],
+                ],
+                corner: corner_00,
+            }
+        } else if normalized_y >= 1.0 {
+            WarpCell {
+                bary_u: 0.5 * (normalized_x + 2.0),
+                bary_v: 0.5 * (normalized_y - 1.0),
+                point_1: [
+                    center[0] - 2.0 * scale[0] + 3.0 * skew[0],
+                    center[1] - 2.0 * scale[1] + 3.0 * skew[1],
+                ],
+                point_2: corner_0c,
+                point_3: [
+                    center[0] - 2.0 * scale[0] + skew[0],
+                    center[1] - 2.0 * scale[1] + skew[1],
+                ],
+                corner: [center[0] + 3.0 * skew[0], center[1] + 3.0 * skew[1]],
+            }
+        } else {
+            let cell_y = clamp_cell(grid_col.floor() as isize, col);
+            let fraction_1 = cell_y as f32 / col as f32;
+            let fraction_2 = (cell_y + 1) as f32 / col as f32;
+            WarpCell {
+                bary_u: 0.5 * (normalized_x + 2.0),
+                bary_v: grid_col - cell_y as f32,
+                point_1: [
+                    center[0] - 2.0 * scale[0] + fraction_2 * skew[0],
+                    center[1] - 2.0 * scale[1] + fraction_2 * skew[1],
+                ],
+                point_2: at(0, cell_y),
+                point_3: [
+                    center[0] - 2.0 * scale[0] + fraction_1 * skew[0],
+                    center[1] - 2.0 * scale[1] + fraction_1 * skew[1],
+                ],
+                corner: at(0, cell_y + 1),
+            }
+        }
+    } else if normalized_x >= 1.0 {
+        if normalized_y <= 0.0 {
+            WarpCell {
+                bary_u: 0.5 * (normalized_x - 1.0),
+                bary_v: 0.5 * (normalized_y + 2.0),
+                point_1: corner_r0,
+                point_2: [
+                    center[0] + 3.0 * scale[0] - 2.0 * skew[0],
+                    center[1] + 3.0 * scale[1] - 2.0 * skew[1],
+                ],
+                point_3: [
+                    center[0] + scale[0] - 2.0 * skew[0],
+                    center[1] + scale[1] - 2.0 * skew[1],
+                ],
+                corner: [center[0] + 3.0 * scale[0], center[1] + 3.0 * scale[1]],
+            }
+        } else if normalized_y >= 1.0 {
+            WarpCell {
+                bary_u: 0.5 * (normalized_x - 1.0),
+                bary_v: 0.5 * (normalized_y - 1.0),
+                point_1: [
+                    center[0] + scale[0] + 3.0 * skew[0],
+                    center[1] + scale[1] + 3.0 * skew[1],
+                ],
+                point_2: [
+                    center[0] + 3.0 * scale[0] + skew[0],
+                    center[1] + 3.0 * scale[1] + skew[1],
+                ],
+                point_3: corner_rc,
+                corner: [
+                    center[0] + 3.0 * scale[0] + 3.0 * skew[0],
+                    center[1] + 3.0 * scale[1] + 3.0 * skew[1],
+                ],
+            }
+        } else {
+            let cell_y = clamp_cell(grid_col.floor() as isize, col);
+            let fraction_1 = cell_y as f32 / col as f32;
+            let fraction_2 = (cell_y + 1) as f32 / col as f32;
+            WarpCell {
+                bary_u: 0.5 * (normalized_x - 1.0),
+                bary_v: grid_col - cell_y as f32,
+                point_1: at(row, cell_y + 1),
+                point_2: [
+                    center[0] + 3.0 * scale[0] + fraction_1 * skew[0],
+                    center[1] + 3.0 * scale[1] + fraction_1 * skew[1],
+                ],
+                point_3: at(row, cell_y),
+                corner: [
+                    center[0] + 3.0 * scale[0] + fraction_2 * skew[0],
+                    center[1] + 3.0 * scale[1] + fraction_2 * skew[1],
+                ],
+            }
+        }
+    } else if normalized_y <= 0.0 {
+        let cell_x = clamp_cell(grid_row.floor() as isize, row);
+        let fraction_1 = cell_x as f32 / row as f32;
+        let fraction_2 = (cell_x + 1) as f32 / row as f32;
+        WarpCell {
+            bary_u: grid_row - cell_x as f32,
+            bary_v: 0.5 * (normalized_y + 2.0),
+            point_1: at(cell_x, 0),
+            point_2: [
+                center[0] + fraction_2 * scale[0] - 2.0 * skew[0],
+                center[1] + fraction_2 * scale[1] - 2.0 * skew[1],
+            ],
+            point_3: [
+                center[0] + fraction_1 * scale[0] - 2.0 * skew[0],
+                center[1] + fraction_1 * scale[1] - 2.0 * skew[1],
+            ],
+            corner: at(cell_x + 1, 0),
+        }
+    } else {
+        let cell_x = clamp_cell(grid_row.floor() as isize, row);
+        let fraction_1 = cell_x as f32 / row as f32;
+        let fraction_2 = (cell_x + 1) as f32 / row as f32;
+        WarpCell {
+            bary_u: grid_row - cell_x as f32,
+            bary_v: 0.5 * (normalized_y - 1.0),
+            point_1: [
+                center[0] + fraction_1 * scale[0] + 3.0 * skew[0],
+                center[1] + fraction_1 * scale[1] + 3.0 * skew[1],
+            ],
+            point_2: at(cell_x + 1, col),
+            point_3: at(cell_x, col),
+            corner: [
+                center[0] + fraction_2 * scale[0] + 3.0 * skew[0],
+                center[1] + fraction_2 * scale[1] + 3.0 * skew[1],
+            ],
+        }
+    };
+
+    finite(cell.evaluate())
 }
 
 fn finite(value: [f32; 2]) -> Option<[f32; 2]> {
@@ -639,9 +638,9 @@ mod tests {
             vec![parent, child],
         );
         let mut states = create_states(&scene);
-        evaluate(&scene, &mut states, &[0.0]).unwrap();
+        evaluate(&scene, &mut states, &[0.0], None, &mut []).unwrap();
 
-        let mapped = transform_point(&scene.deformers[1], &states[1], [1.0, 0.0]).unwrap();
+        let mapped = states[1].map([1.0, 0.0]).unwrap();
         assert!((mapped[0] - 10.0).abs() < 1e-4, "mapped: {mapped:?}");
         assert!((mapped[1] - 11.0).abs() < 1e-4, "mapped: {mapped:?}");
     }

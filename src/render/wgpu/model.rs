@@ -63,6 +63,17 @@ struct Uniforms {
     identity: u32,
 }
 
+// Matches Params in composite.wgsl. Compare the encoded bytes to preserve
+// exact floating-point bits when deciding whether a GPU upload is necessary.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct CompositeParams {
+    multiply: [f32; 4],
+    screen: [f32; 4],
+    modes: [u32; 4],
+    opacity: [f32; 4],
+}
+
 /// Color surfaces are allocated by nesting depth. Offscreen groups share a mask.
 /// Resizing drops the old surfaces. A frame uploads one aligned uniform batch.
 #[derive(Debug)]
@@ -73,19 +84,46 @@ pub struct WgpuModelResources {
     layers: Vec<Surface>,
     composite_output: Option<Surface>,
     group_mask: Option<Surface>,
-    uniform_layout: wgpu::BindGroupLayout,
-    composite_pipeline: wgpu::RenderPipeline,
-    present_pipeline: wgpu::RenderPipeline,
-    mask_params: WgpuMaskParams,
-    fallback_mask: Surface,
     uniforms: Option<Uniforms>,
     uniform_bytes: Vec<u8>,
-    cached_uniform_bytes: Vec<u8>,
     advanced_blends: Vec<Moc3BlendConfig>,
 }
 
+#[derive(Debug)]
+pub(super) struct ModelPipelines {
+    uniform_layout: wgpu::BindGroupLayout,
+    composite: wgpu::RenderPipeline,
+    present: wgpu::RenderPipeline,
+    mask_params: WgpuMaskParams,
+    transparent: Surface,
+}
+
+struct CompositionFrame<'a> {
+    device: &'a wgpu::Device,
+    renderer: &'a WgpuLive2dRenderer,
+    inputs: WgpuModelFrame<'a>,
+    pipelines: &'a ModelPipelines,
+    uniforms: &'a Uniforms,
+}
+
 impl WgpuLive2dRenderer {
-    pub fn create_model_resources(&self, device: &wgpu::Device) -> WgpuModelResources {
+    /// Intermediate surfaces and uniforms are allocated on the first frame
+    /// that needs offscreen composition. Pipelines are shared across models.
+    pub fn create_model_resources(&self, _device: &wgpu::Device) -> WgpuModelResources {
+        WgpuModelResources {
+            format: self.color_format,
+            width: 0,
+            height: 0,
+            layers: Vec::new(),
+            composite_output: None,
+            group_mask: None,
+            uniforms: None,
+            uniform_bytes: Vec::new(),
+            advanced_blends: Vec::new(),
+        }
+    }
+
+    fn create_model_pipelines(&self, device: &wgpu::Device) -> ModelPipelines {
         let uniform_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("live2d.model.uniforms.layout"),
             entries: &[wgpu::BindGroupLayoutEntry {
@@ -140,21 +178,13 @@ impl WgpuLive2dRenderer {
                 cache: None,
             })
         };
-        WgpuModelResources {
-            format: self.color_format,
-            width: 0,
-            height: 0,
-            layers: Vec::new(),
-            composite_output: None,
-            group_mask: None,
-            uniforms: None,
-            uniform_bytes: Vec::new(),
-            cached_uniform_bytes: Vec::new(),
-            advanced_blends: Vec::new(),
-            fallback_mask: create_surface(device, self, 1, 1, wgpu::TextureFormat::R8Unorm),
+        ModelPipelines {
+            // The transparent backdrop must sample exactly like a cleared
+            // layer, including implicit channels on formats without alpha.
+            transparent: create_surface(device, self, 1, 1, self.color_format),
             uniform_layout,
-            composite_pipeline: pipeline("fs_composite", None),
-            present_pipeline: pipeline(
+            composite: pipeline("fs_composite", None),
+            present: pipeline(
                 "fs_present",
                 Some(super::live2d_blend_state(
                     crate::moc3::Moc3DrawableBlendMode::Normal,
@@ -244,26 +274,27 @@ impl WgpuLive2dRenderer {
             return Ok(stats);
         }
         resources.ensure_layer(device, self, 0);
-        let uniforms = resources.uniforms(device, encoder, frame.plan)?;
-        clear(encoder, &resources.layers[0].view);
-        let mut stats = WgpuModelRenderStats::default();
-        resources.render_nodes(
+        let pipelines = self
+            .model_pipelines
+            .get_or_init(|| self.create_model_pipelines(device));
+        let uniforms =
+            resources.uniforms(device, encoder, &pipelines.uniform_layout, frame.plan)?;
+        let composition = CompositionFrame {
             device,
-            self,
-            encoder,
-            frame,
-            &uniforms,
-            &frame.plan.nodes,
-            0,
-            &mut stats,
-        )?;
+            renderer: self,
+            inputs: frame,
+            pipelines,
+            uniforms: &uniforms,
+        };
+        let mut stats = WgpuModelRenderStats::default();
+        resources.render_nodes(encoder, &composition, &frame.plan.nodes, 0, &mut stats)?;
         {
             let mut pass = begin_pass(encoder, target.view, target.load);
-            pass.set_pipeline(&resources.present_pipeline);
+            pass.set_pipeline(&pipelines.present);
             let layer = &resources.layers[0];
             pass.set_bind_group(0, &layer.bind_group, &[]);
-            pass.set_bind_group(1, &resources.fallback_mask.bind_group, &[]);
-            pass.set_bind_group(2, &resources.fallback_mask.bind_group, &[]);
+            pass.set_bind_group(1, &pipelines.transparent.bind_group, &[]);
+            pass.set_bind_group(2, &pipelines.transparent.bind_group, &[]);
             pass.set_bind_group(3, &uniforms.bind_group, &[uniforms.identity]);
             pass.draw(0..3, 0..1);
         }
@@ -284,21 +315,13 @@ impl WgpuModelResources {
                 self.format,
             ));
         }
-        if depth > 0 && self.composite_output.is_none() {
-            self.composite_output = Some(create_surface(
-                device,
-                renderer,
-                self.width,
-                self.height,
-                self.format,
-            ));
-        }
     }
 
     fn uniforms(
         &mut self,
         device: &wgpu::Device,
         encoder: &mut wgpu::CommandEncoder,
+        layout: &wgpu::BindGroupLayout,
         plan: &Moc3RenderPlan,
     ) -> Result<Uniforms, WgpuModelRenderError> {
         let stride = 64u32.div_ceil(device.limits().min_uniform_buffer_offset_alignment)
@@ -323,6 +346,7 @@ impl WgpuModelResources {
         if len as u64 > device.limits().max_buffer_size || len > u32::MAX as usize {
             return Err(WgpuModelRenderError::UniformLimit);
         }
+        let mut changed = self.uniform_bytes.len() != len;
         self.uniform_bytes.resize(len, 0);
         let bytes = &mut self.uniform_bytes;
         let mut encode = |index: usize,
@@ -332,28 +356,24 @@ impl WgpuModelResources {
                           screen: [f32; 3],
                           masked: bool,
                           inverted: bool| {
-            let row = &mut bytes[index * stride as usize..index * stride as usize + 64];
-            for (i, v) in multiply
-                .into_iter()
-                .chain([0.0])
-                .chain(screen)
-                .chain([0.0])
-                .enumerate()
-            {
-                row[i * 4..i * 4 + 4].copy_from_slice(&v.to_ne_bytes());
+            let params = CompositeParams {
+                multiply: [multiply[0], multiply[1], multiply[2], 0.0],
+                screen: [screen[0], screen[1], screen[2], 0.0],
+                modes: [
+                    blend.color as u32,
+                    blend.alpha as u32,
+                    u32::from(masked),
+                    u32::from(inverted),
+                ],
+                opacity: [opacity, 0.0, 0.0, 0.0],
+            };
+            let offset = index * stride as usize;
+            let row = &mut bytes[offset..offset + size_of::<CompositeParams>()];
+            let next = bytemuck::bytes_of(&params);
+            if row != next {
+                row.copy_from_slice(next);
+                changed = true;
             }
-            for (i, v) in [
-                blend.color as u32,
-                blend.alpha as u32,
-                u32::from(masked),
-                u32::from(inverted),
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                row[32 + i * 4..36 + i * 4].copy_from_slice(&v.to_ne_bytes());
-            }
-            row[48..52].copy_from_slice(&opacity.to_ne_bytes());
         };
         for (i, s) in plan.offscreens.iter().enumerate() {
             encode(
@@ -390,7 +410,7 @@ impl WgpuModelResources {
         if let Some(uniforms) = self.uniforms.as_mut()
             && uniforms.buffer.size() >= len as u64
         {
-            if *bytes != self.cached_uniform_bytes {
+            if changed {
                 // Record the upload in this encoder so multiple model encodes
                 // before queue submission retain their own uniform values.
                 let staging = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -399,7 +419,6 @@ impl WgpuModelResources {
                     usage: wgpu::BufferUsages::COPY_SRC,
                 });
                 encoder.copy_buffer_to_buffer(&staging, 0, &uniforms.buffer, 0, len as u64);
-                std::mem::swap(&mut self.uniform_bytes, &mut self.cached_uniform_bytes);
             }
             uniforms.identity = identity;
             return Ok(uniforms.clone());
@@ -411,7 +430,7 @@ impl WgpuModelResources {
         });
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("live2d.model.uniforms.bind_group"),
-            layout: &self.uniform_layout,
+            layout,
             entries: &[wgpu::BindGroupEntry {
                 binding: 0,
                 resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
@@ -428,25 +447,30 @@ impl WgpuModelResources {
             identity,
         };
         self.uniforms = Some(uniforms.clone());
-        std::mem::swap(&mut self.uniform_bytes, &mut self.cached_uniform_bytes);
         Ok(uniforms)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn render_nodes(
         &mut self,
-        device: &wgpu::Device,
-        renderer: &WgpuLive2dRenderer,
         encoder: &mut wgpu::CommandEncoder,
-        frame: WgpuModelFrame<'_>,
-        uniforms: &Uniforms,
+        composition: &CompositionFrame<'_>,
         nodes: &[Moc3RenderNode],
         depth: usize,
         stats: &mut WgpuModelRenderStats,
     ) -> Result<(), WgpuModelRenderError> {
+        let CompositionFrame {
+            device,
+            renderer,
+            inputs: frame,
+            uniforms,
+            ..
+        } = *composition;
         if depth > frame.plan.offscreens.len() + 1 {
             return Err(WgpuModelRenderError::InvalidPlan);
         }
+        // Clear alongside the first draw, or supply a transparent backdrop
+        // if the first operation on this layer is itself a composite.
+        let mut has_backdrop = false;
         let mut index = 0;
         while index < nodes.len() {
             if let Moc3RenderNode::Drawable(i) = nodes[index] {
@@ -456,8 +480,13 @@ impl WgpuModelResources {
                     .get(i)
                     .ok_or(WgpuModelRenderError::InvalidPlan)?;
                 if !blend.is_advanced() {
-                    let mut pass =
-                        begin_pass(encoder, &self.layers[depth].view, wgpu::LoadOp::Load);
+                    let load = if has_backdrop {
+                        wgpu::LoadOp::Load
+                    } else {
+                        wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
+                    };
+                    let mut pass = begin_pass(encoder, &self.layers[depth].view, load);
+                    has_backdrop = true;
                     let mut state = WgpuDrawState::default();
                     while let Some(Moc3RenderNode::Drawable(i)) = nodes.get(index) {
                         if frame
@@ -487,10 +516,12 @@ impl WgpuModelResources {
                     continue;
                 }
                 self.ensure_layer(device, renderer, depth + 1);
-                clear(encoder, &self.layers[depth + 1].view);
                 {
-                    let mut pass =
-                        begin_pass(encoder, &self.layers[depth + 1].view, wgpu::LoadOp::Load);
+                    let mut pass = begin_pass(
+                        encoder,
+                        &self.layers[depth + 1].view,
+                        wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    );
                     let mut state = WgpuDrawState::default();
                     stats.drawable_draws += u32::from(renderer.draw_model_drawable(
                         &mut pass,
@@ -512,11 +543,13 @@ impl WgpuModelResources {
                     .ok_or(WgpuModelRenderError::InvalidPlan)?;
                 self.composite(
                     encoder,
-                    uniforms,
+                    composition,
                     depth,
+                    has_backdrop,
                     (frame.plan.offscreens.len() + slot) as u32 * uniforms.stride,
                     false,
                 );
+                has_backdrop = true;
                 stats.composite_draws += 1;
             } else if let Moc3RenderNode::Offscreen(i) = nodes[index] {
                 let group = frame
@@ -526,40 +559,51 @@ impl WgpuModelResources {
                     .ok_or(WgpuModelRenderError::InvalidPlan)?;
                 if group.enabled && group.opacity > 0.0 {
                     self.ensure_layer(device, renderer, depth + 1);
-                    clear(encoder, &self.layers[depth + 1].view);
-                    self.render_nodes(
-                        device,
-                        renderer,
-                        encoder,
-                        frame,
-                        uniforms,
-                        &group.nodes,
-                        depth + 1,
-                        stats,
-                    )?;
+                    self.render_nodes(encoder, composition, &group.nodes, depth + 1, stats)?;
                     // The descendants have consumed their masks. Render this
                     // group's mask into the same surface just before sampling it.
                     let masked = !group.masks.is_empty();
                     if masked {
-                        self.render_group_mask(device, renderer, encoder, frame, &group.masks)?;
+                        self.render_group_mask(encoder, composition, &group.masks)?;
                     }
-                    self.composite(encoder, uniforms, depth, i as u32 * uniforms.stride, masked);
+                    self.composite(
+                        encoder,
+                        composition,
+                        depth,
+                        has_backdrop,
+                        i as u32 * uniforms.stride,
+                        masked,
+                    );
+                    has_backdrop = true;
                     stats.composite_draws += 1;
                 }
             }
             index += 1;
+        }
+        if !has_backdrop {
+            // Empty or disabled groups still composite a transparent source.
+            let _ = begin_pass(
+                encoder,
+                &self.layers[depth].view,
+                wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+            );
         }
         Ok(())
     }
 
     fn render_group_mask(
         &mut self,
-        device: &wgpu::Device,
-        renderer: &WgpuLive2dRenderer,
         encoder: &mut wgpu::CommandEncoder,
-        frame: WgpuModelFrame<'_>,
+        composition: &CompositionFrame<'_>,
         masks: &[i32],
     ) -> Result<(), WgpuModelRenderError> {
+        let CompositionFrame {
+            device,
+            renderer,
+            inputs: frame,
+            pipelines,
+            ..
+        } = *composition;
         // The composite shader samples red at full target resolution.
         let mask = self.group_mask.get_or_insert_with(|| {
             create_surface(
@@ -577,7 +621,7 @@ impl WgpuModelResources {
         );
         pass.set_pipeline(renderer.group_mask_pipeline(frame.meshes.material_buffer().is_some()));
         pass.set_bind_group(1, frame.transform.bind_group(), &[]);
-        pass.set_bind_group(2, self.mask_params.bind_group(), &[]);
+        pass.set_bind_group(2, pipelines.mask_params.bind_group(), &[]);
         let mut state = WgpuDrawState::default();
         for &raw in masks {
             let index = usize::try_from(raw).map_err(|_| WgpuModelRenderError::InvalidPlan)?;
@@ -604,35 +648,46 @@ impl WgpuModelResources {
     fn composite(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
-        uniforms: &Uniforms,
+        composition: &CompositionFrame<'_>,
         depth: usize,
+        has_backdrop: bool,
         offset: u32,
         masked: bool,
     ) {
-        // The full-screen composite reads the parent in place and writes every
-        // pixel to the shared spare surface. Swap them for the next pass.
-        let output = self.composite_output.as_mut().unwrap();
-        let (ancestors, descendants) = self.layers.split_at_mut(depth + 1);
-        let parent = &mut ancestors[depth];
-        let child = &descendants[0];
+        let CompositionFrame {
+            device,
+            renderer,
+            pipelines,
+            uniforms,
+            ..
+        } = *composition;
+        let backdrop = if has_backdrop {
+            let spare = self.composite_output.get_or_insert_with(|| {
+                create_surface(device, renderer, self.width, self.height, self.format)
+            });
+            // Keep the current backdrop for sampling while the composite
+            // writes every output pixel into the spare surface.
+            std::mem::swap(&mut self.layers[depth], spare);
+            &*spare
+        } else {
+            &pipelines.transparent
+        };
         let mut pass = begin_pass(
             encoder,
-            &output.view,
+            &self.layers[depth].view,
             wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
         );
-        pass.set_pipeline(&self.composite_pipeline);
-        pass.set_bind_group(0, &child.bind_group, &[]);
-        pass.set_bind_group(1, &parent.bind_group, &[]);
+        pass.set_pipeline(&pipelines.composite);
+        pass.set_bind_group(0, &self.layers[depth + 1].bind_group, &[]);
+        pass.set_bind_group(1, &backdrop.bind_group, &[]);
         let mask = if masked {
             self.group_mask.as_ref().unwrap()
         } else {
-            &self.fallback_mask
+            &pipelines.transparent
         };
         pass.set_bind_group(2, &mask.bind_group, &[]);
         pass.set_bind_group(3, &uniforms.bind_group, &[offset]);
         pass.draw(0..3, 0..1);
-        drop(pass);
-        std::mem::swap(parent, output);
     }
 }
 
@@ -684,9 +739,6 @@ fn begin_pass<'a>(
         multiview_mask: None,
     })
 }
-fn clear(encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView) {
-    let _ = begin_pass(encoder, view, wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT));
-}
 
 fn simple_blend_mode(blend: Moc3BlendConfig) -> crate::moc3::Moc3DrawableBlendMode {
     use crate::moc3::{Moc3ColorBlendMode as Color, Moc3DrawableBlendMode as Mode};
@@ -707,31 +759,43 @@ mod tests {
         let (device, _queue) = wgpu::Device::noop(&Default::default());
         let renderer = WgpuLive2dRenderer::new(&device, wgpu::TextureFormat::Rgba8Unorm);
         let mut resources = renderer.create_model_resources(&device);
+        let pipelines = renderer.create_model_pipelines(&device);
+        let layout = &pipelines.uniform_layout;
         let mut encoder = device.create_command_encoder(&Default::default());
         let mut plan = Moc3RenderPlan {
             nodes: vec![],
             offscreens: vec![],
             drawable_blends: vec![Default::default(); 128],
         };
-        let first = resources.uniforms(&device, &mut encoder, &plan).unwrap();
+        let first = resources
+            .uniforms(&device, &mut encoder, layout, &plan)
+            .unwrap();
         assert_eq!(first.buffer.size(), u64::from(first.stride));
-        let unchanged = resources.uniforms(&device, &mut encoder, &plan).unwrap();
+        let unchanged = resources
+            .uniforms(&device, &mut encoder, layout, &plan)
+            .unwrap();
         assert_eq!(first.buffer, unchanged.buffer);
         assert_eq!(first.bind_group, unchanged.bind_group);
         for blend in &mut plan.drawable_blends {
             blend.color = Moc3ColorBlendMode::Lighten;
         }
-        let grown = resources.uniforms(&device, &mut encoder, &plan).unwrap();
+        let grown = resources
+            .uniforms(&device, &mut encoder, layout, &plan)
+            .unwrap();
         assert_ne!(first.buffer, grown.buffer);
         assert_eq!(grown.buffer.size(), 2 * u64::from(first.stride));
         for blend in &mut plan.drawable_blends {
             blend.color = Moc3ColorBlendMode::Overlay;
         }
-        let changed = resources.uniforms(&device, &mut encoder, &plan).unwrap();
+        let changed = resources
+            .uniforms(&device, &mut encoder, layout, &plan)
+            .unwrap();
         assert_eq!(grown.buffer, changed.buffer);
         assert_eq!(grown.bind_group, changed.bind_group);
         plan.drawable_blends.clear();
-        let shrunk = resources.uniforms(&device, &mut encoder, &plan).unwrap();
+        let shrunk = resources
+            .uniforms(&device, &mut encoder, layout, &plan)
+            .unwrap();
         assert_eq!(grown.buffer, shrunk.buffer);
         assert_eq!(shrunk.identity, 0);
         let _ = encoder.finish();

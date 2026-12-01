@@ -1,5 +1,7 @@
 //! Automatic Cubism 2 behaviours: eye blinking and drag smoothing.
 
+use std::borrow::Cow;
+
 use super::runtime::Moc2Runtime;
 
 const DEFAULT_BLINK_INTERVAL_MS: f32 = 4000.0;
@@ -30,8 +32,8 @@ pub struct Moc2EyeBlink {
     closed_ms: f32,
     opening_ms: f32,
     close_if_zero: bool,
-    left_id: String,
-    right_id: String,
+    left_id: Cow<'static, str>,
+    right_id: Cow<'static, str>,
     rng_state: u32,
 }
 
@@ -46,8 +48,8 @@ impl Default for Moc2EyeBlink {
             closed_ms: DEFAULT_CLOSED_MS,
             opening_ms: DEFAULT_OPENING_MS,
             close_if_zero: true,
-            left_id: "PARAM_EYE_L_OPEN".to_owned(),
-            right_id: "PARAM_EYE_R_OPEN".to_owned(),
+            left_id: Cow::Borrowed("PARAM_EYE_L_OPEN"),
+            right_id: Cow::Borrowed("PARAM_EYE_R_OPEN"),
             rng_state: 0x9e37_79b9,
         }
     }
@@ -61,8 +63,8 @@ impl Moc2EyeBlink {
 
     /// Changes the parameter ids driven by the blink controller.
     pub fn set_eye_parameter_ids(&mut self, left: impl Into<String>, right: impl Into<String>) {
-        self.left_id = left.into();
-        self.right_id = right.into();
+        self.left_id = Cow::Owned(left.into());
+        self.right_id = Cow::Owned(right.into());
     }
 
     /// Controls whether a closed eye is `0.0` or `-1.0`.

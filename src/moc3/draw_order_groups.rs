@@ -49,6 +49,7 @@ impl Moc3DrawOrderGroups {
         part_offscreens: &[i32],
         offscreens: &mut [super::Moc3OffscreenState],
     ) -> Option<Vec<super::Moc3RenderNode>> {
+        let mut nodes = Vec::new();
         self.collect_nodes(
             0,
             0,
@@ -57,7 +58,10 @@ impl Moc3DrawOrderGroups {
             part_enable,
             part_offscreens,
             offscreens,
-        )
+            &mut Vec::new(),
+            &mut nodes,
+        )?;
+        Some(nodes)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -70,20 +74,28 @@ impl Moc3DrawOrderGroups {
         part_enable: &[bool],
         part_offscreens: &[i32],
         offscreens: &mut [super::Moc3OffscreenState],
-    ) -> Option<Vec<super::Moc3RenderNode>> {
+        ordered: &mut Vec<(i32, usize)>,
+        nodes: &mut Vec<super::Moc3RenderNode>,
+    ) -> Option<()> {
         use super::Moc3RenderNode;
         if depth > self.groups.len() {
             return None;
         }
-        let mut nodes = Vec::new();
-        for object in self.ordered_members(index, drawable_orders, part_orders, part_enable)? {
+        let members =
+            self.ordered_members(index, drawable_orders, part_orders, part_enable, ordered)?;
+        for slot in members.clone() {
+            let object = self.objects[ordered[slot].1];
             if object.object_type == OBJECT_TYPE_DRAWABLE {
                 nodes.push(Moc3RenderNode::Drawable(object.object_idx));
             } else if object.object_type == OBJECT_TYPE_PART {
                 if object.self_group_idx == index {
                     return None;
                 }
-                let child = self.collect_nodes(
+                let offscreen = part_offscreens
+                    .get(object.object_idx)
+                    .and_then(|&v| usize::try_from(v).ok());
+                let mut child = Vec::new();
+                self.collect_nodes(
                     object.self_group_idx,
                     depth + 1,
                     drawable_orders,
@@ -91,20 +103,23 @@ impl Moc3DrawOrderGroups {
                     part_enable,
                     part_offscreens,
                     offscreens,
+                    ordered,
+                    if offscreen.is_some() {
+                        &mut child
+                    } else {
+                        nodes
+                    },
                 )?;
-                if let Some(id) = part_offscreens
-                    .get(object.object_idx)
-                    .and_then(|&v| usize::try_from(v).ok())
-                {
+                if let Some(id) = offscreen {
                     offscreens.get_mut(id)?.nodes = child;
                     nodes.push(Moc3RenderNode::Offscreen(id));
-                } else {
-                    nodes.extend(child);
                 }
             }
         }
-        Some(nodes)
+        ordered.truncate(members.start);
+        Some(())
     }
+
     pub fn parse(bytes: &[u8]) -> Result<Option<Self>> {
         let header = Moc3Header::parse(bytes)?;
         let offsets = Moc3SectionOffsets::parse(bytes)?;
@@ -227,10 +242,12 @@ impl Moc3DrawOrderGroups {
             part_offscreen_indices,
             offscreen_count,
             &mut render_orders,
+            &mut Vec::new(),
         )?;
         Some(render_orders)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn render_orders_into(
         &self,
         drawable_draw_orders: &[i32],
@@ -239,11 +256,13 @@ impl Moc3DrawOrderGroups {
         part_offscreen_indices: &[i32],
         offscreen_count: usize,
         render_orders: &mut Vec<i32>,
+        ordered: &mut Vec<(i32, usize)>,
     ) -> Option<()> {
         if drawable_draw_orders.len() != self.drawable_count {
             return None;
         }
 
+        ordered.clear();
         render_orders.clear();
         render_orders.resize(self.drawable_count + offscreen_count, 0);
         self.expand_group(
@@ -254,6 +273,7 @@ impl Moc3DrawOrderGroups {
             part_enable,
             part_offscreen_indices,
             render_orders,
+            ordered,
         )
     }
 
@@ -263,7 +283,8 @@ impl Moc3DrawOrderGroups {
         drawable_orders: &[i32],
         part_orders: &[i32],
         part_enable: &[bool],
-    ) -> Option<impl Iterator<Item = &GroupObject>> {
+        ordered: &mut Vec<(i32, usize)>,
+    ) -> Option<std::ops::Range<usize>> {
         let group = self.groups.get(group_index)?;
         let members = self
             .objects
@@ -272,7 +293,8 @@ impl Moc3DrawOrderGroups {
         let max = group.max_draw_order.max(min);
         // Order values can be sparse. Store one entry per member and use its
         // original offset to preserve the model's ordering for ties.
-        let mut ordered = Vec::with_capacity(members.len());
+        let start = ordered.len();
+        ordered.reserve(members.len());
         for (offset, object) in members.iter().enumerate() {
             let order = match object.object_type {
                 OBJECT_TYPE_DRAWABLE => *drawable_orders.get(object.object_idx)?,
@@ -283,10 +305,10 @@ impl Moc3DrawOrderGroups {
                 }
                 _ => min,
             };
-            ordered.push((order.clamp(min, max), offset));
+            ordered.push((order.clamp(min, max), group.object_begin + offset));
         }
-        ordered.sort_unstable();
-        Some(ordered.into_iter().map(move |(_, offset)| &members[offset]))
+        ordered[start..].sort_unstable();
+        Some(start..ordered.len())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -299,14 +321,18 @@ impl Moc3DrawOrderGroups {
         part_enable: &[bool],
         part_offscreen_indices: &[i32],
         render_orders: &mut [i32],
+        ordered: &mut Vec<(i32, usize)>,
     ) -> Option<()> {
         let mut rank = start_rank;
-        for object in self.ordered_members(
+        let members = self.ordered_members(
             group_index,
             drawable_draw_orders,
             part_draw_orders,
             part_enable,
-        )? {
+            ordered,
+        )?;
+        for slot in members.clone() {
+            let object = self.objects[ordered[slot].1];
             if object.object_type == OBJECT_TYPE_PART {
                 if let Some(offscreen) = part_offscreen_indices
                     .get(object.object_idx)
@@ -327,6 +353,7 @@ impl Moc3DrawOrderGroups {
                         part_enable,
                         part_offscreen_indices,
                         render_orders,
+                        ordered,
                     )?;
                     rank += i32::try_from(self.groups.get(child)?.subtree_drawable_count).ok()?;
                 }
@@ -336,6 +363,7 @@ impl Moc3DrawOrderGroups {
             }
         }
 
+        ordered.truncate(members.start);
         Some(())
     }
 }

@@ -26,6 +26,7 @@ mod offsets;
 mod parse;
 mod parts;
 
+pub(crate) use art_meshes::Moc3MeshBinding;
 pub use art_meshes::{Moc3ArtMeshInfo, Moc3ArtMeshes};
 pub use canvas::Moc3CanvasInfo;
 pub use compositing::{
@@ -45,7 +46,7 @@ pub use ids::Moc3Ids;
 pub use keyform_bindings::Moc3KeyformBindings;
 pub use keyforms::{Moc3ArtMeshKeyformInfo, Moc3ArtMeshKeyforms};
 pub(crate) use mesh_build::{
-    Moc3MeshUpdateScratch, update_moc3_drawable_meshes_with_parameters_offscreen_and_part_opacities,
+    Moc3MeshUpdateScratch, build_moc3_drawable_poses, update_moc3_drawable_poses,
 };
 pub use mesh_build::{
     build_moc3_drawable_meshes_for_default_pose,

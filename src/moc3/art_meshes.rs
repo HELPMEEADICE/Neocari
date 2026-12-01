@@ -91,6 +91,19 @@ impl Moc3ArtMeshInfo {
     }
 }
 
+/// The static mesh data needed after UVs, indices and mask lists have been
+/// copied into the drawable. Keep only these bindings in a running model.
+#[derive(Debug, Copy, Clone)]
+pub(crate) struct Moc3MeshBinding {
+    pub(super) glued: bool,
+    /// Evaluated mesh opacity before the owner part's opacity is applied.
+    pub(crate) opacity: f32,
+    pub(super) enabled: bool,
+    pub(super) band: i32,
+    pub(super) parent: i32,
+    pub(super) render_order: i32,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Moc3ArtMeshes {
     enabled: Vec<bool>,
@@ -311,6 +324,17 @@ impl Moc3ArtMeshes {
         .map(|flag| flag != 0)
         .collect();
         Ok(parsed)
+    }
+
+    pub(crate) fn mesh_binding(&self, index: usize) -> Option<Moc3MeshBinding> {
+        Some(Moc3MeshBinding {
+            glued: false,
+            opacity: 1.0,
+            enabled: self.art_mesh_is_enabled(index)?,
+            band: self.art_mesh_keyform_binding_band_index(index)?,
+            parent: self.art_mesh_parent_deformer_index(index)?,
+            render_order: self.art_mesh_render_order(index)?,
+        })
     }
 
     pub fn meshes(&self) -> &[Moc3ArtMeshInfo] {

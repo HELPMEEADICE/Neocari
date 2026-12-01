@@ -52,6 +52,9 @@ pub struct Moc2Runtime {
     parameter_values: Vec<f32>,
     saved_parameter_values: Vec<f32>,
     part_opacities: Vec<f32>,
+    evaluated_parameters: Vec<f32>,
+    evaluated_part_opacities: Vec<f32>,
+    mesh_cache_valid: bool,
     deformer_states: Vec<Moc2DeformerState>,
     meshes: Vec<Moc3DrawableMesh>,
     point_scratch: Vec<f32>,
@@ -84,16 +87,32 @@ impl Moc2Runtime {
             .collect::<Vec<_>>();
         let deformer_states = deformers::create_states(&scene);
         let meshes = blank_meshes(&scene)?;
+        let max_points = scene
+            .drawables
+            .iter()
+            .map(|drawable| drawable.point_count)
+            .chain(
+                scene
+                    .deformers
+                    .iter()
+                    .filter(|deformer| deformer.target.is_some())
+                    .map(|deformer| deformer.kind.grid_point_count()),
+            )
+            .max()
+            .unwrap_or(0);
 
         let mut runtime = Self {
             saved_parameter_values: parameter_values.clone(),
+            evaluated_parameters: parameter_values.clone(),
+            evaluated_part_opacities: part_opacities.clone(),
+            mesh_cache_valid: false,
+            sorted_indices: (0..meshes.len()).collect(),
             scene,
             parameter_values,
             part_opacities,
             deformer_states,
             meshes,
-            point_scratch: Vec::new(),
-            sorted_indices: Vec::new(),
+            point_scratch: vec![0.0; max_points * 2],
             motion_manager: Moc2MotionManager::new(),
             expression_manager: Moc2ExpressionManager::new(),
             physics: None,
@@ -475,82 +494,91 @@ impl Moc2Runtime {
 
     /// Rebuilds drawable meshes from the current parameter and part state.
     pub fn update_meshes(&mut self) -> Option<()> {
+        // Only parameters defined when the scene was built can drive a pivot.
+        // Motion, physics and user code may append auxiliary parameters later.
+        let parameters = &self.parameter_values[..self.evaluated_parameters.len()];
+        let previous = self
+            .mesh_cache_valid
+            .then_some(self.evaluated_parameters.as_slice());
+        if self.mesh_cache_valid
+            && same_bits(parameters, &self.evaluated_parameters)
+            && same_bits(&self.part_opacities, &self.evaluated_part_opacities)
+        {
+            return Some(());
+        }
+        // A failed evaluation can leave partially updated geometry. Rebuild it
+        // on the next call even if the user restores the last successful pose.
+        self.mesh_cache_valid = false;
         deformers::evaluate(
             &self.scene,
             &mut self.deformer_states,
-            &self.parameter_values,
+            parameters,
+            previous,
+            &mut self.point_scratch,
         )?;
 
-        let max_points = self
-            .scene
-            .drawables
-            .iter()
-            .map(|drawable| drawable.point_count)
-            .max()
-            .unwrap_or(0);
-        self.point_scratch.resize(max_points.max(1) * 2, 0.0);
-
-        let Self {
-            scene,
-            parameter_values,
-            part_opacities,
-            deformer_states,
-            meshes,
-            point_scratch,
-            sorted_indices,
-            ..
-        } = self;
-
-        for (drawable_index, drawable) in scene.drawables.iter().enumerate() {
-            let sample = drawable.pivots.sample(parameter_values)?;
+        let mut order_changed = previous.is_none();
+        for (drawable, mesh) in self.scene.drawables.iter().zip(&mut self.meshes) {
+            let parent = match drawable.target {
+                Some(index) => Some(self.deformer_states.get(index)?),
+                None => None,
+            };
+            let part_opacity =
+                |opacities: &[f32]| opacities.get(drawable.part_index).copied().unwrap_or(1.0);
+            let current_opacity = part_opacity(&self.part_opacities);
+            if previous
+                .is_some_and(|previous| !drawable.pivots.inputs_changed(previous, parameters))
+                && parent.is_none_or(|parent| !parent.changed)
+                && current_opacity.to_bits()
+                    == part_opacity(&self.evaluated_part_opacities).to_bits()
+            {
+                continue;
+            }
+            let sample = drawable.pivots.sample(parameters)?;
             let draw_order = sample.interpolate_int(&drawable.draw_orders)?;
-            let mut opacity = sample.interpolate_float(&drawable.opacities)?
-                * part_opacities
-                    .get(drawable.part_index)
-                    .copied()
-                    .unwrap_or(1.0);
-            let point_count = drawable.point_count;
-            let scratch = point_scratch.get_mut(..point_count * 2)?;
+            let mut opacity = sample.interpolate_float(&drawable.opacities)? * current_opacity;
+            let scratch = self.point_scratch.get_mut(..drawable.point_count * 2)?;
             sample.interpolate_points(&drawable.positions, scratch)?;
 
             let mut visible = !sample.is_outside();
-            if let Some(target) = drawable.target {
-                let state = deformer_states.get(target)?;
-                if state.is_available() {
-                    let deformer = scene.deformers.get(target)?;
+            if let Some(parent) = parent {
+                if parent.is_available() {
                     for point in scratch.as_chunks_mut::<2>().0 {
-                        *point = deformers::transform_point(deformer, state, *point)?;
+                        *point = parent.map(*point)?;
                     }
-                    opacity *= state.total_opacity;
+                    opacity *= parent.total_opacity;
                 } else {
                     visible = false;
                 }
             }
-
-            let mesh = meshes.get_mut(drawable_index)?;
-            for (vertex, position) in mesh
+            for (vertex, point) in mesh
                 .vertices_mut()
                 .iter_mut()
                 .zip(scratch.as_chunks::<2>().0)
             {
-                vertex.set_position(*position);
+                vertex.set_position(*point);
             }
             mesh.set_opacity(if visible { opacity } else { 0.0 });
+            order_changed |= mesh.draw_order() != draw_order as f32;
             mesh.set_draw_order(draw_order as f32);
         }
 
-        sorted_indices.clear();
-        sorted_indices.extend(0..meshes.len());
-        sorted_indices.sort_by(|left, right| {
-            meshes[*left]
-                .draw_order()
-                .total_cmp(&meshes[*right].draw_order())
-                .then_with(|| left.cmp(right))
-        });
-        for (rank, index) in sorted_indices.iter().enumerate() {
-            meshes[*index].set_render_order(rank as i32);
+        if order_changed {
+            self.sorted_indices.sort_unstable_by(|left, right| {
+                self.meshes[*left]
+                    .draw_order()
+                    .total_cmp(&self.meshes[*right].draw_order())
+                    .then_with(|| left.cmp(right))
+            });
+            for (rank, index) in self.sorted_indices.iter().enumerate() {
+                self.meshes[*index].set_render_order(rank as i32);
+            }
         }
 
+        self.evaluated_parameters.copy_from_slice(parameters);
+        self.evaluated_part_opacities
+            .copy_from_slice(&self.part_opacities);
+        self.mesh_cache_valid = true;
         Some(())
     }
 
@@ -567,10 +595,7 @@ impl Moc2Runtime {
     /// Coordinates are in model pixels. Returns `None` when no drawable with an
     /// id contains the point.
     pub fn hit_test(&self, x: f32, y: f32) -> Option<&str> {
-        let mut indices = (0..self.meshes.len()).collect::<Vec<_>>();
-        indices.sort_by_key(|index| self.meshes[*index].render_order());
-
-        for index in indices.into_iter().rev() {
+        for &index in self.sorted_indices.iter().rev() {
             let mesh = &self.meshes[index];
             if mesh.opacity() <= 0.0 {
                 continue;
@@ -684,6 +709,13 @@ impl Moc2Runtime {
         let breath = self.ensure_parameter_index("PARAM_BREATH");
         self.write_parameter_weighted(breath, 0.5 + 0.5 * (t / 3.2345).sin(), 1.0);
     }
+}
+
+fn same_bits(left: &[f32], right: &[f32]) -> bool {
+    debug_assert_eq!(left.len(), right.len());
+    left.iter()
+        .zip(right)
+        .all(|(a, b)| a.to_bits() == b.to_bits())
 }
 
 fn blank_meshes(scene: &Moc2Scene) -> Option<Vec<Moc3DrawableMesh>> {
@@ -831,6 +863,85 @@ mod tests {
         runtime.update_meshes().unwrap();
         assert_eq!(runtime.meshes()[0].vertices()[0].position(), [10.0, 0.0]);
         assert_eq!(runtime.meshes()[0].vertices()[2].position(), [10.0, 1.0]);
+    }
+
+    #[test]
+    fn cached_mesh_follows_ancestor_transform_and_visibility() {
+        use crate::moc2::scene::{Moc2Affine, Moc2Deformer, Moc2DeformerKind};
+        let mut scene = test_scene();
+        scene.parameters[0].maximum = 2.0;
+        let drawable = &mut scene.drawables[0];
+        let fixed = Moc2PivotTable::new(vec![]).unwrap();
+        let root = Moc2Deformer {
+            id: "root".into(),
+            target: None,
+            pivots: drawable.pivots.clone(),
+            opacities: vec![1.0, 0.5],
+            kind: Moc2DeformerKind::Rotation {
+                affines: vec![
+                    Moc2Affine::identity(),
+                    Moc2Affine {
+                        origin_x: 10.0,
+                        ..Moc2Affine::identity()
+                    },
+                ],
+            },
+        };
+        let child = Moc2Deformer {
+            id: "child".into(),
+            target: Some(0),
+            pivots: fixed.clone(),
+            opacities: vec![],
+            kind: Moc2DeformerKind::Warp {
+                x_cells: 1,
+                y_cells: 1,
+                points: vec![0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            },
+        };
+        scene.deformers.extend([root, child]);
+        drawable.pivots = fixed;
+        drawable.target = Some(1);
+        let mut runtime = Moc2Runtime::new(scene).unwrap();
+        for (value, x, opacity) in [(1.0, 10.0, 0.5), (2.0, 0.0, 0.0), (0.5, 5.0, 0.75)] {
+            runtime.set_parameter("ParamX", value);
+            runtime.update_meshes().unwrap();
+            let mesh = &runtime.meshes()[0];
+            assert_eq!(mesh.vertices()[0].position(), [x, 0.0]);
+            assert_eq!(mesh.opacity(), opacity);
+        }
+    }
+
+    #[test]
+    fn hit_test_follows_cached_draw_order_and_ties() {
+        let mut scene = test_scene();
+        let drawable = &mut scene.drawables[0];
+        drawable.draw_orders = vec![0, 2];
+        drawable.positions.copy_within(0..6, 6);
+        let mut other = drawable.clone();
+        other.id = "other".into();
+        other.draw_orders = vec![1, 1];
+        scene.drawables.push(other);
+        let mut runtime = Moc2Runtime::new(scene).unwrap();
+        for (value, expected) in [(0.0, "other"), (1.0, "D_face"), (0.5, "other")] {
+            runtime.set_parameter("ParamX", value);
+            runtime.update_meshes().unwrap();
+            assert_eq!(runtime.hit_test(0.2, 0.2), Some(expected));
+        }
+    }
+
+    #[test]
+    fn retry_after_partial_evaluation_restores_prior_pose() {
+        let mut scene = test_scene();
+        let mut incomplete = scene.drawables[0].clone();
+        incomplete.positions.truncate(6);
+        scene.drawables.push(incomplete);
+        let mut runtime = Moc2Runtime::new(scene).unwrap();
+        let initial = runtime.meshes().to_vec();
+        runtime.set_parameter("ParamX", 1.0);
+        assert!(runtime.update_meshes().is_none());
+        runtime.set_parameter("ParamX", 0.0);
+        runtime.update_meshes().unwrap();
+        assert_eq!(runtime.meshes(), initial);
     }
 
     #[test]

@@ -117,6 +117,23 @@ pub(super) enum ComposedDeformer {
 }
 
 impl ComposedDeformer {
+    pub(super) fn transform(&self) -> crate::core::DeformerTransform<'_> {
+        match self {
+            Self::Warp(warp) => crate::core::DeformerTransform::Warp {
+                grid: &warp.grid,
+                cols: warp.cols,
+                rows: warp.rows,
+                interpolation: warp.interpolation,
+            },
+            Self::Rotation(rotation) => crate::core::DeformerTransform::Rotation {
+                angle_degrees: rotation.angle_degrees,
+                scale: rotation.scale,
+                translation: rotation.origin,
+                flip_x: rotation.flip_x,
+                flip_y: rotation.flip_y,
+            },
+        }
+    }
     fn is_enabled(&self) -> bool {
         match self {
             Self::Warp(w) => w.enabled,
@@ -172,20 +189,19 @@ pub(super) struct ComposedRotation {
     pub(super) screen_color: [f32; 3],
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Default, Clone, PartialEq)]
 pub struct ComposedDeformers {
-    deformers: Vec<ComposedDeformer>,
+    pub(super) deformers: Vec<Option<ComposedDeformer>>,
+    pub(super) changed: Vec<bool>,
 }
 
 impl ComposedDeformers {
-    pub(super) fn deformer_is_enabled(&self, parent_index: i32) -> bool {
-        usize::try_from(parent_index)
-            .ok()
-            .and_then(|i| self.deformers.get(i))
-            .is_none_or(ComposedDeformer::is_enabled)
+    pub(super) fn parent_changed(&self, parent: i32) -> bool {
+        usize::try_from(parent).is_ok_and(|i| self.changed.get(i).copied().unwrap_or(true))
     }
-    pub(super) fn new(deformers: Vec<ComposedDeformer>) -> Self {
-        Self { deformers }
+
+    pub(super) fn deformer_is_enabled(&self, parent_index: i32) -> bool {
+        parent_is_enabled(&self.deformers, parent_index)
     }
 
     pub(super) fn transform_vertices(
@@ -193,42 +209,19 @@ impl ComposedDeformers {
         parent_deformer_index: i32,
         vertices: &mut [Vector2],
     ) -> Option<()> {
-        if parent_deformer_index < 0 {
+        if parent_deformer_index < 0 || vertices.is_empty() {
             return Some(());
         }
-        let index = usize::try_from(parent_deformer_index).ok()?;
-        for vertex in vertices {
-            *vertex = apply_one(self.deformers.get(index)?, *vertex)?;
-        }
-        Some(())
+        let parent = parent_deformer(&self.deformers, parent_deformer_index)?;
+        parent.transform().apply_to_vertices(vertices)
     }
 
     pub(super) fn deformer_opacity(&self, parent_deformer_index: i32) -> f32 {
-        if parent_deformer_index < 0 {
-            return 1.0;
-        }
-        let index = match usize::try_from(parent_deformer_index) {
-            Ok(value) => value,
-            Err(_) => return 1.0,
-        };
-        self.deformers
-            .get(index)
-            .map(ComposedDeformer::opacity_accum)
-            .unwrap_or(1.0)
+        parent_opacity_accum(&self.deformers, parent_deformer_index)
     }
 
     pub(super) fn deformer_colors(&self, parent_deformer_index: i32) -> ([f32; 3], [f32; 3]) {
-        if parent_deformer_index < 0 {
-            return (DEFAULT_MULTIPLY_COLOR, DEFAULT_SCREEN_COLOR);
-        }
-        let index = match usize::try_from(parent_deformer_index) {
-            Ok(value) => value,
-            Err(_) => return (DEFAULT_MULTIPLY_COLOR, DEFAULT_SCREEN_COLOR),
-        };
-        self.deformers
-            .get(index)
-            .map(ComposedDeformer::colors)
-            .unwrap_or((DEFAULT_MULTIPLY_COLOR, DEFAULT_SCREEN_COLOR))
+        parent_colors(&self.deformers, parent_deformer_index)
     }
 }
 

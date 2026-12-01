@@ -66,6 +66,22 @@ fn render(
             .create_rgba8_texture(device, queue, 1, 1, &rgba)
             .unwrap()
     });
+    render_with_textures(
+        device, queue, renderer, resources, meshes, plan, &textures, read,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_with_textures(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    renderer: &WgpuLive2dRenderer,
+    resources: &mut WgpuModelResources,
+    meshes: &[Moc3DrawableMesh],
+    plan: &Moc3RenderPlan,
+    textures: &[neocari::render::wgpu::WgpuTexture],
+    read: bool,
+) -> (Vec<u8>, WgpuModelRenderStats) {
     let meshes = WgpuMeshBuffers::from_drawables(device, meshes).unwrap();
     let mut clipping = WgpuClippingPlan::from_mesh_buffers(&meshes);
     clipping.prepare_single_texture_masks(&meshes).unwrap();
@@ -104,7 +120,7 @@ fn render(
             WgpuModelFrame {
                 plan,
                 meshes: &meshes,
-                textures: &textures,
+                textures,
                 clipping: &clipping,
                 mask_target: &mask,
                 transform: &transform,
@@ -310,6 +326,81 @@ fn cases(device: &wgpu::Device, queue: &wgpu::Queue, read: bool) {
     assert_pixel(&pixels, 4, [60.0 / 255.0; 4]);
     assert_pixel(&pixels, 7, [0.0; 4]);
     assert_eq!(stats.allocated_mask_layers, 1);
+
+    // Compare the first composite's single transparent texel against a full
+    // cleared backdrop at both nesting levels. Drawable 3 has zero opacity.
+    plan.nodes.insert(0, Node::Drawable(3));
+    plan.offscreens[0].nodes.insert(0, Node::Drawable(3));
+    let (cleared, _) = render(
+        device,
+        queue,
+        &renderer,
+        &mut resources,
+        &meshes,
+        &plan,
+        read,
+    );
+    assert_eq!(pixels, cleared);
+
+    // Reuse the populated layers for an empty group. Its old contents must
+    // not survive when no drawable pass clears the group this frame.
+    plan.offscreens[0].nodes.clear();
+    let (empty, _) = render(
+        device,
+        queue,
+        &renderer,
+        &mut resources,
+        &meshes,
+        &plan,
+        read,
+    );
+    assert!(empty.iter().all(|&byte| byte == 0));
+}
+
+// Exercise padded GPU rows and the image decoder's color conversion path.
+fn compare_png_uploads(device: &wgpu::Device, queue: &wgpu::Queue) {
+    let renderer = WgpuLive2dRenderer::new(device, wgpu::TextureFormat::Rgba8Unorm);
+    let mut resources = renderer.create_model_resources(device);
+    let meshes = [quad(0, 1.0, 1.0)];
+    let plan = Moc3RenderPlan {
+        nodes: vec![Node::Drawable(0)],
+        offscreens: vec![],
+        drawable_blends: vec![Default::default()],
+    };
+    let path =
+        std::env::temp_dir().join(format!("neocari-texture-upload-{}.png", std::process::id()));
+    for color in [
+        image::ColorType::Rgba8,
+        image::ColorType::Rgb8,
+        image::ColorType::L16,
+    ] {
+        let size = 5 * 7 * usize::from(color.bytes_per_pixel());
+        let pixels: Vec<_> = (0..size).map(|i| (i * 31) as u8).collect();
+        image::save_buffer(&path, &pixels, 5, 7, color).unwrap();
+        let reference = image::open(&path).unwrap().into_rgba8();
+        let mut render_texture = |texture| {
+            render_with_textures(
+                device,
+                queue,
+                &renderer,
+                &mut resources,
+                &meshes,
+                &plan,
+                &[texture],
+                true,
+            )
+            .0
+        };
+        let expected = render_texture(
+            renderer
+                .create_rgba8_texture(device, queue, 5, 7, &reference)
+                .unwrap(),
+        );
+        assert!(expected.iter().any(|&v| v != 0));
+        let result = render_texture(renderer.load_png_texture(device, queue, &path).unwrap());
+        assert_eq!(result, expected, "{color:?}");
+    }
+    std::fs::remove_file(path).unwrap();
 }
 
 #[test]
@@ -333,5 +424,6 @@ fn gpu_composition_pixels_match_porter_duff_and_nested_masks() {
         eprintln!("composition adapter: {}", adapter.get_info().name);
         let (device, queue) = adapter.request_device(&Default::default()).await.unwrap();
         cases(&device, &queue, true);
+        compare_png_uploads(&device, &queue);
     });
 }

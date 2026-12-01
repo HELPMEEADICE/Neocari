@@ -1,0 +1,115 @@
+use std::{
+    error::Error,
+    fs::File,
+    io::{BufReader, Seek},
+    path::{Path, PathBuf},
+};
+
+use super::{WgpuLive2dRenderer, WgpuTexture, WgpuTextureError};
+
+/// An image could not be decoded or uploaded as a model texture.
+#[derive(Debug, thiserror::Error)]
+#[error("failed to load texture {path}: {source}")]
+pub struct WgpuTextureLoadError {
+    path: PathBuf,
+    #[source]
+    source: Box<dyn Error + Send + Sync>,
+}
+
+impl WgpuLive2dRenderer {
+    /// Decodes a PNG and uploads it with the same RGBA8 pixels as
+    /// [`crate::assets::DecodedTexture::load`]. Ordinary RGBA8 atlases need
+    /// only a decoded scanline in addition to the GPU transfer buffer.
+    pub fn load_png_texture(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        path: impl AsRef<Path>,
+    ) -> Result<WgpuTexture, WgpuTextureLoadError> {
+        let path = path.as_ref();
+        self.upload_png(device, queue, path)
+            .map_err(|source| WgpuTextureLoadError {
+                path: path.to_owned(),
+                source,
+            })
+    }
+
+    fn upload_png(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        path: &Path,
+    ) -> Result<WgpuTexture, Box<dyn Error + Send + Sync>> {
+        let mut file = BufReader::new(File::open(path)?);
+        let mut limits = image::Limits::default();
+        let max_bytes = usize::try_from(limits.max_alloc.unwrap_or(u64::MAX)).unwrap_or(usize::MAX);
+        let mut decoder =
+            png::Decoder::new_with_limits(&mut file, png::Limits { bytes: max_bytes });
+        decoder.set_transformations(png::Transformations::EXPAND);
+        let mut reader = decoder.read_info()?;
+        let info = reader.info();
+        let (width, height) = (info.width, info.height);
+        limits.check_dimensions(width, height)?;
+        let device_limits = device.limits();
+        if width > device_limits.max_texture_dimension_2d
+            || height > device_limits.max_texture_dimension_2d
+        {
+            return Err(WgpuTextureError::InvalidTextureSize { width, height }.into());
+        }
+        let row_bytes = width * 4;
+        let stride = row_bytes.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let transfer_size = u64::from(stride) * u64::from(height);
+
+        if reader.output_color_type() != (png::ColorType::Rgba, png::BitDepth::Eight)
+            || info.interlaced
+            || info.animation_control.is_some()
+            || transfer_size > device_limits.max_buffer_size
+            || usize::try_from(transfer_size).is_err()
+        {
+            // Keep the image decoder's color conversions and Adam7/APNG handling.
+            drop(reader);
+            file.rewind()?;
+            let pixels = image::ImageReader::with_format(file, image::ImageFormat::Png)
+                .decode()?
+                .into_rgba8();
+            return Ok(self.create_rgba8_texture(device, queue, width, height, &pixels)?);
+        }
+
+        limits.reserve(u64::from(row_bytes) * u64::from(height))?;
+        let transfer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("live2d.png.upload"),
+            size: transfer_size,
+            usage: wgpu::BufferUsages::MAP_WRITE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: true,
+        });
+        {
+            let mut mapped = transfer.slice(..).get_mapped_range_mut()?;
+            let mut offset = 0;
+            while let Some(row) = reader.next_row()? {
+                mapped
+                    .slice(offset..offset + row_bytes as usize)
+                    .copy_from_slice(row.data());
+                offset += stride as usize;
+            }
+        }
+        transfer.unmap();
+        let texture = self.allocate_rgba8_texture(device, width, height);
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("live2d.png.upload"),
+        });
+        encoder.copy_buffer_to_texture(
+            wgpu::TexelCopyBufferInfo {
+                buffer: &transfer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(stride),
+                    rows_per_image: Some(height),
+                },
+            },
+            texture.texture.as_image_copy(),
+            texture.texture.size(),
+        );
+        queue.submit([encoder.finish()]);
+        Ok(texture)
+    }
+}

@@ -187,11 +187,38 @@ impl Moc3Glues {
         self.binding_indices.is_empty()
     }
 
+    pub(crate) fn mark_mesh_bindings(&self, bindings: &mut [super::Moc3MeshBinding]) {
+        for &index in self
+            .art_mesh_indices_a
+            .iter()
+            .chain(&self.art_mesh_indices_b)
+        {
+            if let Some(binding) = usize::try_from(index)
+                .ok()
+                .and_then(|i| bindings.get_mut(i))
+            {
+                // Glue modifies the final vertices in place. Rebuild both ends
+                // from their unglued poses before applying this frame's glue.
+                binding.glued = true;
+            }
+        }
+    }
+
     pub(crate) fn apply(
         &self,
         meshes: &mut [Moc3DrawableMesh],
         bindings: &Moc3KeyformBindings,
         parameter_values: &[f32],
+    ) -> Option<()> {
+        self.apply_with_slots(meshes, bindings, parameter_values, &mut Vec::new())
+    }
+
+    pub(crate) fn apply_with_slots(
+        &self,
+        meshes: &mut [Moc3DrawableMesh],
+        bindings: &Moc3KeyformBindings,
+        parameter_values: &[f32],
+        slots: &mut Vec<super::keyform_bindings::Moc3KeyformSlot>,
     ) -> Option<()> {
         for index in 0..self.len() {
             let info_count = usize::try_from(*self.info_counts.get(index)?).ok()?;
@@ -207,7 +234,7 @@ impl Moc3Glues {
             if !meshes.get(mesh_a)?.is_enabled() || !meshes.get(mesh_b)?.is_enabled() {
                 continue;
             }
-            let intensity = self.interpolate_intensity(index, bindings, parameter_values)?;
+            let intensity = self.interpolate_intensity(index, bindings, parameter_values, slots)?;
             let info_begin = usize::try_from(*self.info_begin_indices.get(index)?).ok()?;
             let info_end = info_begin.checked_add(info_count)?;
             let weights = self.info_weights.get(info_begin..info_end)?;
@@ -224,16 +251,20 @@ impl Moc3Glues {
         index: usize,
         bindings: &Moc3KeyformBindings,
         parameter_values: &[f32],
+        slots: &mut Vec<super::keyform_bindings::Moc3KeyformSlot>,
     ) -> Option<f32> {
         let keyform_count = usize::try_from(*self.keyform_counts.get(index)?).ok()?;
-        let mut slots = bindings.keyform_slots(
+        bindings.keyform_slots_into(
             *self.binding_indices.get(index)?,
             keyform_count,
             parameter_values,
+            slots,
         )?;
         let begin = usize::try_from(*self.keyform_begin_indices.get(index)?).ok()?;
         let mut intensity = 0.0f32;
-        slots.extend(bindings.blend_shapes.glue_slots(index, parameter_values)?);
+        bindings
+            .blend_shapes
+            .append_glue_slots(index, parameter_values, slots)?;
         for slot in slots {
             let keyform_index = slot.index(begin)?;
             intensity += *self.keyform_intensities.get(keyform_index)? * slot.weight;

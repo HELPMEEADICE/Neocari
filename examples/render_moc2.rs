@@ -1,7 +1,7 @@
 use std::{error::Error, path::PathBuf, sync::mpsc, time::Duration};
 
 use neocari::{
-    assets::{DecodedTexture, load_moc2_model_without_textures},
+    assets::load_moc2_model_without_textures,
     core::Matrix44,
     render::wgpu::{WgpuClippingPlan, WgpuLive2dRenderer, WgpuMaskRenderTarget, WgpuMeshBuffers},
 };
@@ -83,17 +83,8 @@ async fn render() -> Result<(), Box<dyn Error>> {
         .settings()
         .texture_files()
         .iter()
-        .map(|path| {
-            let texture = DecodedTexture::load(model_dir.join(path))?;
-            Ok(renderer.create_rgba8_texture(
-                &device,
-                &queue,
-                texture.width(),
-                texture.height(),
-                texture.rgba(),
-            )?)
-        })
-        .collect::<Result<Vec<_>, Box<dyn Error>>>()?;
+        .map(|path| renderer.load_png_texture(&device, &queue, model_dir.join(path)))
+        .collect::<Result<Vec<_>, _>>()?;
     eprintln!("textures uploaded");
     let mesh_buffers = WgpuMeshBuffers::from_static_drawables(&device, drawables)
         .ok_or("failed to create GPU mesh buffers")?;
@@ -101,8 +92,13 @@ async fn render() -> Result<(), Box<dyn Error>> {
     let mut clipping_plan = WgpuClippingPlan::from_mesh_buffers(&mesh_buffers);
     clipping_plan.prepare_single_texture_masks(&mesh_buffers)?;
     let clipping_resources = renderer.create_clipping_resources(&device, &clipping_plan)?;
+    let mask_size = if clipping_plan.contexts().is_empty() {
+        1
+    } else {
+        MASK_SIZE
+    };
     let mask_target: WgpuMaskRenderTarget =
-        renderer.create_mask_render_target(&device, MASK_SIZE)?;
+        renderer.create_mask_render_target(&device, mask_size)?;
 
     let scale_y = 1.5 / bounds_height;
     let scale_x = scale_y * HEIGHT as f32 / WIDTH as f32;

@@ -43,6 +43,26 @@ fn parses_motion3_meta_and_curve_identity() {
 }
 
 #[test]
+fn long_curves_preserve_step_boundaries_and_file_order() {
+    for ends in [[1, 2, 2, 3, 4, 5, 6, 7, 8], [1, 6, 2, 3, 4, 5, 6, 7, 8]] {
+        let mut segments = vec![0, 0];
+        for (i, end) in ends.iter().enumerate() {
+            segments.extend([3, *end, i as i32 + 1]);
+        }
+        let motion = Motion3::from_json_str(&format!(
+            r#"{{"Version":3,"Meta":{{"Duration":8,"Fps":30,"Loop":false}},
+            "Curves":[{{"Target":"Parameter","Id":"X","Segments":{segments:?}}}]}}"#
+        ))
+        .unwrap();
+        let curve = &motion.curves()[0];
+        for time in [0.5, 1.0, 1.75, 2.0, 3.0, 7.99, 8.0, f32::NAN] {
+            let expected = ends.iter().position(|&end| time < end as f32).unwrap_or(8) + 1;
+            assert_eq!(curve.sample(time), Some(expected as f32));
+        }
+    }
+}
+
+#[test]
 fn samples_linear_motion_segment() {
     let curve = Motion3::from_json_str(
         r#"{

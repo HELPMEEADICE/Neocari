@@ -449,6 +449,19 @@ impl Moc2Runtime {
         delta_seconds: f32,
         apply_parameters: impl FnOnce(&mut Self),
     ) -> Option<()> {
+        self.advance_parameters(delta_seconds);
+        apply_parameters(self);
+        self.update_meshes()
+    }
+
+    /// Advances animation and reports whether the evaluated pose needed to be
+    /// rebuilt. Returns `None` if mesh evaluation failed.
+    pub fn update_if_needed(&mut self, delta_seconds: f32) -> Option<bool> {
+        self.advance_parameters(delta_seconds);
+        self.update_meshes_if_needed()
+    }
+
+    fn advance_parameters(&mut self, delta_seconds: f32) {
         let delta_seconds = delta_seconds.max(0.0);
         self.time += delta_seconds;
         let now = self.time;
@@ -487,13 +500,14 @@ impl Moc2Runtime {
             pose.update(self, delta_seconds);
             self.pose = Some(pose);
         }
-
-        apply_parameters(self);
-        self.update_meshes()
     }
 
     /// Rebuilds drawable meshes from the current parameter and part state.
     pub fn update_meshes(&mut self) -> Option<()> {
+        self.update_meshes_if_needed().map(|_| ())
+    }
+
+    fn update_meshes_if_needed(&mut self) -> Option<bool> {
         // Only parameters defined when the scene was built can drive a pivot.
         // Motion, physics and user code may append auxiliary parameters later.
         let parameters = &self.parameter_values[..self.evaluated_parameters.len()];
@@ -504,7 +518,7 @@ impl Moc2Runtime {
             && same_bits(parameters, &self.evaluated_parameters)
             && same_bits(&self.part_opacities, &self.evaluated_part_opacities)
         {
-            return Some(());
+            return Some(false);
         }
         // A failed evaluation can leave partially updated geometry. Rebuild it
         // on the next call even if the user restores the last successful pose.
@@ -579,7 +593,7 @@ impl Moc2Runtime {
         self.evaluated_part_opacities
             .copy_from_slice(&self.part_opacities);
         self.mesh_cache_valid = true;
-        Some(())
+        Some(true)
     }
 
     /// Returns the drawable meshes in model order.
@@ -863,6 +877,18 @@ mod tests {
         runtime.update_meshes().unwrap();
         assert_eq!(runtime.meshes()[0].vertices()[0].position(), [10.0, 0.0]);
         assert_eq!(runtime.meshes()[0].vertices()[2].position(), [10.0, 1.0]);
+    }
+
+    #[test]
+    fn static_animation_reports_unchanged_meshes() {
+        let mut runtime = runtime();
+        runtime.update(0.0).unwrap();
+        let initial = runtime.meshes().to_vec();
+        assert_eq!(runtime.update_if_needed(0.0), Some(false));
+        assert!(runtime.set_part_opacity("P_face", 0.5));
+        assert_eq!(runtime.update_if_needed(0.0), Some(true));
+        assert_ne!(runtime.meshes(), initial);
+        assert_eq!(runtime.update_if_needed(0.0), Some(false));
     }
 
     #[test]

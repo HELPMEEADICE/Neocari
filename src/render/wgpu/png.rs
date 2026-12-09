@@ -6,6 +6,7 @@ use std::{
 };
 
 use super::{WgpuLive2dRenderer, WgpuTexture, WgpuTextureError};
+use crate::assets::DecodedTexture;
 
 /// An image could not be decoded or uploaded as a model texture.
 #[derive(Debug, thiserror::Error)]
@@ -27,11 +28,43 @@ impl WgpuLive2dRenderer {
         path: impl AsRef<Path>,
     ) -> Result<WgpuTexture, WgpuTextureLoadError> {
         let path = path.as_ref();
-        self.upload_png(device, queue, path)
+        self.upload_png(device, queue, path, |_, _, _| {})
             .map_err(|source| WgpuTextureLoadError {
                 path: path.to_owned(),
                 source,
             })
+    }
+
+    /// Uploads a model texture and visits its tightly packed RGBA8 rows in file
+    /// order. Non-interlaced RGBA8 PNGs can be streamed directly to a transfer
+    /// buffer. Other files retain the regular image decoder's conversions.
+    pub fn load_texture_with_rows(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        path: impl AsRef<Path>,
+        visit_row: impl FnMut(u32, u32, &[u8]),
+    ) -> Result<WgpuTexture, WgpuTextureLoadError> {
+        let path = path.as_ref();
+        let result = if image::ImageFormat::from_path(path).ok() == Some(image::ImageFormat::Png) {
+            self.upload_png(device, queue, path, visit_row)
+        } else {
+            DecodedTexture::load(path)
+                .map_err(|error| Box::new(error) as Box<dyn Error + Send + Sync>)
+                .and_then(|pixels| {
+                    self.upload_decoded(
+                        device,
+                        queue,
+                        (pixels.width(), pixels.height()),
+                        pixels.rgba(),
+                        visit_row,
+                    )
+                })
+        };
+        result.map_err(|source| WgpuTextureLoadError {
+            path: path.to_owned(),
+            source,
+        })
     }
 
     fn upload_png(
@@ -39,6 +72,7 @@ impl WgpuLive2dRenderer {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         path: &Path,
+        mut visit_row: impl FnMut(u32, u32, &[u8]),
     ) -> Result<WgpuTexture, Box<dyn Error + Send + Sync>> {
         let mut file = BufReader::new(File::open(path)?);
         let mut limits = image::Limits::default();
@@ -72,7 +106,7 @@ impl WgpuLive2dRenderer {
             let pixels = image::ImageReader::with_format(file, image::ImageFormat::Png)
                 .decode()?
                 .into_rgba8();
-            return Ok(self.create_rgba8_texture(device, queue, width, height, &pixels)?);
+            return self.upload_decoded(device, queue, (width, height), &pixels, visit_row);
         }
 
         limits.reserve(u64::from(row_bytes) * u64::from(height))?;
@@ -86,6 +120,7 @@ impl WgpuLive2dRenderer {
             let mut mapped = transfer.slice(..).get_mapped_range_mut()?;
             let mut offset = 0;
             while let Some(row) = reader.next_row()? {
+                visit_row(width, height, row.data());
                 mapped
                     .slice(offset..offset + row_bytes as usize)
                     .copy_from_slice(row.data());
@@ -110,6 +145,22 @@ impl WgpuLive2dRenderer {
             texture.texture.size(),
         );
         queue.submit([encoder.finish()]);
+        Ok(texture)
+    }
+
+    fn upload_decoded(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        (width, height): (u32, u32),
+        pixels: &[u8],
+        mut visit_row: impl FnMut(u32, u32, &[u8]),
+    ) -> Result<WgpuTexture, Box<dyn Error + Send + Sync>> {
+        let texture = self.create_rgba8_texture(device, queue, width, height, pixels)?;
+        queue.submit([]);
+        for row in pixels.chunks_exact(width as usize * 4) {
+            visit_row(width, height, row);
+        }
         Ok(texture)
     }
 }

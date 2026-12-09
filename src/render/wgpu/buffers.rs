@@ -757,6 +757,19 @@ impl WgpuMeshBuffers {
         queue: &wgpu::Queue,
         meshes: &[Moc3DrawableMesh],
     ) -> Result<WgpuMeshUpdate, WgpuMeshUpdateError> {
+        self.update_drawables_with_changes(queue, meshes, |_, _, _| {})
+    }
+
+    /// Updates the drawables and reports changes relevant to cached clipping.
+    /// The callback receives the drawable index, whether its bounds changed,
+    /// and whether its positions, UVs or enabled state changed. Opacity and
+    /// color do not affect the mask shader.
+    pub fn update_drawables_with_changes(
+        &mut self,
+        queue: &wgpu::Queue,
+        meshes: &[Moc3DrawableMesh],
+        mut changed: impl FnMut(usize, bool, bool),
+    ) -> Result<WgpuMeshUpdate, WgpuMeshUpdateError> {
         if self.static_geometry {
             return Err(WgpuMeshUpdateError::StaticGeometry);
         }
@@ -781,7 +794,7 @@ impl WgpuMeshBuffers {
         let mut visibility_changed = false;
         let mut order_changed = false;
         for (index, (drawable, mesh)) in self.drawables.iter_mut().zip(meshes).enumerate() {
-            let (geometry_dirty, material_dirty, update_bounds) =
+            let (geometry_dirty, material_dirty, update_bounds, vertices_changed) =
                 if let Some(upload) = &mut self.packed_upload {
                     let range =
                         drawable.vertex_range.start as usize..drawable.vertex_range.end as usize;
@@ -814,7 +827,12 @@ impl WgpuMeshBuffers {
                             &mut upload_stats,
                         );
                     }
-                    (geometry_dirty, material_dirty, geometry_dirty)
+                    (
+                        geometry_dirty,
+                        material_dirty,
+                        geometry_dirty,
+                        geometry_dirty,
+                    )
                 } else {
                     let snapshot = drawable.vertex_snapshot.as_mut().unwrap();
                     let changes = snapshot.changes(mesh);
@@ -831,18 +849,29 @@ impl WgpuMeshBuffers {
                             &mut upload_stats,
                         );
                     }
-                    (dirty, false, changes.bounds_changed)
+                    (
+                        dirty,
+                        false,
+                        changes.bounds_changed,
+                        changes.vertex_data_changed,
+                    )
                 };
             geometry_uploads += usize::from(geometry_dirty);
             material_uploads += usize::from(material_dirty);
             uploads += usize::from(geometry_dirty || material_dirty);
 
             let was_visible = drawable.is_visible();
+            let was_enabled = drawable.info.is_enabled();
             let old_bounds = drawable.info.bounds();
             let old_draw_order = crate::core::draw_order_from_raw(drawable.draw_order());
             let old_render_order = drawable.render_order();
             drawable.info.update_dynamic_fields(mesh, update_bounds);
-            bounds_changed |= old_bounds != drawable.info.bounds();
+            let moved_bounds = old_bounds != drawable.info.bounds();
+            let mask_changed = vertices_changed || was_enabled != drawable.info.is_enabled();
+            if moved_bounds || mask_changed {
+                changed(index, moved_bounds, mask_changed);
+            }
+            bounds_changed |= moved_bounds;
             visibility_changed |= was_visible != drawable.is_visible();
             order_changed |= old_draw_order
                 != crate::core::draw_order_from_raw(drawable.draw_order())

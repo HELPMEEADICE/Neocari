@@ -24,7 +24,11 @@ pub struct DrawableInfo {
 impl DrawableInfo {
     /// Creates render metadata from a runtime drawable mesh.
     pub fn from_mesh(mesh: &Moc3DrawableMesh) -> Self {
-        let masks = Arc::<[i32]>::from(mesh.masks());
+        let masks: Arc<[i32]> = if mesh.masks().is_empty() {
+            Arc::default()
+        } else {
+            Arc::from(mesh.masks())
+        };
         let mask_key = sorted_mask_key(&masks);
 
         Self {
@@ -104,7 +108,7 @@ impl DrawableInfo {
 }
 
 fn sorted_mask_key(masks: &Arc<[i32]>) -> Arc<[i32]> {
-    if masks.len() <= 1 {
+    if masks.is_sorted() {
         return Arc::clone(masks);
     }
 

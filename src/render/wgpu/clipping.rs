@@ -1,3 +1,5 @@
+use std::num::NonZeroUsize;
+
 use crate::render::common::{ClippingContext, ClippingLayoutError, ClippingPlan};
 
 use super::{
@@ -105,7 +107,8 @@ impl WgpuPreparedClippingContext {
 #[derive(Debug)]
 pub struct WgpuClippingResources {
     pub(super) contexts: Vec<WgpuPreparedClippingContext>,
-    pub(super) drawable_context_indices: Vec<Option<usize>>,
+    // One-based indices keep missing entries as compact as populated entries.
+    pub(super) drawable_context_indices: Vec<Option<NonZeroUsize>>,
 }
 
 impl WgpuClippingResources {
@@ -117,8 +120,21 @@ impl WgpuClippingResources {
         &self,
         drawable_index: usize,
     ) -> Option<&WgpuPreparedClippingContext> {
-        self.drawable_context_indices
+        self.indexed_context_for_drawable(drawable_index)
+            .map(|(_, context)| context)
+    }
+
+    pub(super) fn indexed_context_for_drawable(
+        &self,
+        drawable_index: usize,
+    ) -> Option<(usize, &WgpuPreparedClippingContext)> {
+        let index = self
+            .drawable_context_indices
             .get(drawable_index)
-            .and_then(|context_index| context_index.and_then(|index| self.contexts.get(index)))
+            .copied()
+            .flatten()?
+            .get()
+            - 1;
+        Some((index, &self.contexts[index]))
     }
 }

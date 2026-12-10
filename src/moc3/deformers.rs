@@ -601,21 +601,12 @@ impl Moc3Deformers {
     ) -> Option<()> {
         let begin = usize::try_from(*self.warp_keyform_begin_indices.get(warp_index)?).ok()?;
         let vertex_count = usize::try_from(*self.warp_vertex_counts.get(warp_index)?).ok()?;
-        grid.clear();
         grid.resize(vertex_count, Vector2::default());
 
-        for slot in slots {
+        for (index, &slot) in slots.iter().enumerate() {
             let keyform_index = slot.index(begin)?;
             let source = self.warp_grid(warp_index, keyform_index)?;
-            if source.len() != grid.len() {
-                return None;
-            }
-            for (target, source) in grid.iter_mut().zip(source) {
-                *target = Vector2::new(
-                    target.x() + source[0] * slot.weight,
-                    target.y() + source[1] * slot.weight,
-                );
-            }
+            slot.accumulate_positions(grid, source, index == 0)?;
         }
 
         Some(())
@@ -633,7 +624,7 @@ impl Moc3Deformers {
         let mut scale = 0.0f32;
         let first = slots
             .iter()
-            .find(|slot| slot.global_index.is_none() && slot.weight > 0.0)?;
+            .find(|slot| !slot.is_blend_shape && slot.weight > 0.0)?;
         let first_index = first.index(begin)?;
         let flip_x = *self.rotation_keyform_reflect_xs.get(first_index)?;
         let flip_y = *self.rotation_keyform_reflect_ys.get(first_index)?;
@@ -795,10 +786,10 @@ fn interpolate_colors(
     let mut multiply = [0.0; 3];
     let mut screen = [0.0; 3];
     for slot in slots {
-        if slot.global_index.is_some() {
+        if slot.is_blend_shape {
             continue;
         }
-        let color_index = begin.checked_add(slot.local_index)?;
+        let color_index = begin.checked_add(slot.keyform_index)?;
         for channel in 0..3 {
             multiply[channel] += multiply_colors[channel].get(color_index).copied()? * slot.weight;
             screen[channel] += screen_colors[channel].get(color_index).copied()? * slot.weight;

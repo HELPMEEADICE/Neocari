@@ -18,9 +18,9 @@ pub struct WgpuTextureLoadError {
 }
 
 impl WgpuLive2dRenderer {
-    /// Decodes a PNG and uploads it with the same RGBA8 pixels as
-    /// [`crate::assets::DecodedTexture::load`]. Ordinary RGBA8 atlases need
-    /// only a decoded scanline in addition to the GPU transfer buffer.
+    /// Decodes and uploads a PNG as RGBA8, matching the regular asset loader.
+    /// Ordinary 8-bit atlases stream through scanline storage into the GPU
+    /// transfer buffer.
     pub fn load_png_texture(
         &self,
         device: &wgpu::Device,
@@ -36,8 +36,9 @@ impl WgpuLive2dRenderer {
     }
 
     /// Uploads a model texture and visits its tightly packed RGBA8 rows in file
-    /// order. Non-interlaced RGBA8 PNGs can be streamed directly to a transfer
-    /// buffer. Other files retain the regular image decoder's conversions.
+    /// order. Non-interlaced 8-bit PNGs can stream through a transfer buffer.
+    /// Other files use the regular image decoder's conversions. A streaming
+    /// decode error may occur after some rows have already been visited.
     pub fn load_texture_with_rows(
         &self,
         device: &wgpu::Device,
@@ -94,7 +95,9 @@ impl WgpuLive2dRenderer {
         let stride = row_bytes.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
         let transfer_size = u64::from(stride) * u64::from(height);
 
-        if reader.output_color_type() != (png::ColorType::Rgba, png::BitDepth::Eight)
+        let (color, depth) = reader.output_color_type();
+        if depth != png::BitDepth::Eight
+            || color == png::ColorType::Indexed
             || info.interlaced
             || info.animation_control.is_some()
             || transfer_size > device_limits.max_buffer_size
@@ -109,7 +112,7 @@ impl WgpuLive2dRenderer {
             return self.upload_decoded(device, queue, (width, height), &pixels, visit_row);
         }
 
-        limits.reserve(u64::from(row_bytes) * u64::from(height))?;
+        limits.reserve(u64::from(width) * u64::from(height) * color.samples() as u64)?;
         let transfer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("live2d.png.upload"),
             size: transfer_size,
@@ -118,12 +121,22 @@ impl WgpuLive2dRenderer {
         });
         {
             let mut mapped = transfer.slice(..).get_mapped_range_mut()?;
+            let mut converted = Vec::new();
+            if color != png::ColorType::Rgba {
+                converted.resize(row_bytes as usize, 0);
+            }
             let mut offset = 0;
             while let Some(row) = reader.next_row()? {
-                visit_row(width, height, row.data());
+                let pixels = if converted.is_empty() {
+                    row.data()
+                } else {
+                    expand_rgba_row(color, row.data(), &mut converted);
+                    &converted
+                };
+                visit_row(width, height, pixels);
                 mapped
                     .slice(offset..offset + row_bytes as usize)
-                    .copy_from_slice(row.data());
+                    .copy_from_slice(pixels);
                 offset += stride as usize;
             }
         }
@@ -162,5 +175,28 @@ impl WgpuLive2dRenderer {
             visit_row(width, height, row);
         }
         Ok(texture)
+    }
+}
+
+fn expand_rgba_row(color: png::ColorType, source: &[u8], output: &mut [u8]) {
+    let pixels = output.chunks_exact_mut(4);
+    match color {
+        png::ColorType::Rgb => {
+            for (rgba, rgb) in pixels.zip(source.chunks_exact(3)) {
+                rgba.copy_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
+            }
+        }
+        png::ColorType::Grayscale => {
+            for (rgba, &gray) in pixels.zip(source) {
+                rgba.copy_from_slice(&[gray, gray, gray, 255]);
+            }
+        }
+        png::ColorType::GrayscaleAlpha => {
+            for (rgba, gray_alpha) in pixels.zip(source.chunks_exact(2)) {
+                let gray = gray_alpha[0];
+                rgba.copy_from_slice(&[gray, gray, gray, gray_alpha[1]]);
+            }
+        }
+        png::ColorType::Rgba | png::ColorType::Indexed => unreachable!(),
     }
 }

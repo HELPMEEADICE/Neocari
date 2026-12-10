@@ -51,17 +51,49 @@ impl Transform {
                 grid,
                 x_cells,
                 y_cells,
-            } => warp_map_point(point, grid, *x_cells, *y_cells),
+            } => WarpGrid::new(grid, *x_cells, *y_cells)?.map(point),
             Self::Rotation {
                 x_axis,
                 y_axis,
                 origin,
-            } => Some([
-                x_axis[0] * point[0] - y_axis[0] * point[1] + origin[0],
-                x_axis[1] * point[0] + y_axis[1] * point[1] + origin[1],
-            ]),
+            } => Some(map_rotation(point, *x_axis, *y_axis, *origin)),
         }
     }
+
+    fn map_points(&self, points: &mut [[f32; 2]]) -> Option<()> {
+        if points.is_empty() {
+            return Some(());
+        }
+        match self {
+            Self::Warp {
+                grid,
+                x_cells,
+                y_cells,
+            } => {
+                let grid = WarpGrid::new(grid, *x_cells, *y_cells)?;
+                for point in points {
+                    *point = grid.map(*point)?;
+                }
+            }
+            Self::Rotation {
+                x_axis,
+                y_axis,
+                origin,
+            } => {
+                for point in points {
+                    *point = map_rotation(*point, *x_axis, *y_axis, *origin);
+                }
+            }
+        }
+        Some(())
+    }
+}
+
+fn map_rotation(point: [f32; 2], x_axis: [f32; 2], y_axis: [f32; 2], origin: [f32; 2]) -> [f32; 2] {
+    [
+        x_axis[0] * point[0] - y_axis[0] * point[1] + origin[0],
+        x_axis[1] * point[0] + y_axis[1] * point[1] + origin[1],
+    ]
 }
 
 impl Moc2DeformerState {
@@ -89,6 +121,10 @@ impl Moc2DeformerState {
     pub(crate) fn map(&self, point: [f32; 2]) -> Option<[f32; 2]> {
         self.transform.map(point)
     }
+    pub(crate) fn map_points(&self, points: &mut [[f32; 2]]) -> Option<()> {
+        self.transform.map_points(points)
+    }
+
     /// Returns whether the deformer can transform geometry this frame.
     pub(crate) fn is_available(&self) -> bool {
         self.available && !self.outside
@@ -254,66 +290,78 @@ fn angle_between(from: [f32; 2], to: [f32; 2]) -> f32 {
     difference
 }
 
-/// Maps a point through a warp grid, including Cubism 2's extrapolation rules
-/// for points outside the grid.
-pub(crate) fn warp_map_point(
-    point: [f32; 2],
-    grid: &[f32],
+struct WarpGrid<'a> {
+    points: &'a [[f32; 2]],
     x_cells: usize,
     y_cells: usize,
-) -> Option<[f32; 2]> {
-    if x_cells == 0 || y_cells == 0 {
-        return None;
+    row_stride: usize,
+}
+
+impl<'a> WarpGrid<'a> {
+    fn new(grid: &'a [f32], x_cells: usize, y_cells: usize) -> Option<Self> {
+        if x_cells == 0 || y_cells == 0 {
+            return None;
+        }
+        let row_stride = x_cells + 1;
+        let points = grid.as_chunks::<2>().0;
+        if points.len() < row_stride.checked_mul(y_cells + 1)? {
+            return None;
+        }
+        Some(Self {
+            points,
+            x_cells,
+            y_cells,
+            row_stride,
+        })
     }
-    let row = x_cells;
-    let col = y_cells;
-    let row_stride = row + 1;
-    let grid = grid.as_chunks::<2>().0;
-    if grid.len() < row_stride.checked_mul(col + 1)? {
-        return None;
+
+    /// Maps through the grid using Cubism 2 extrapolation for points outside it.
+    #[inline]
+    fn map(&self, point: [f32; 2]) -> Option<[f32; 2]> {
+        let row = self.x_cells;
+        let col = self.y_cells;
+        let at = |x: usize, y: usize| self.points[x + y * self.row_stride];
+        let normalized_x = point[0];
+        let normalized_y = point[1];
+        let grid_row = normalized_x * row as f32;
+        let grid_col = normalized_y * col as f32;
+
+        if grid_row < 0.0 || grid_col < 0.0 || row as f32 <= grid_row || col as f32 <= grid_col {
+            return extrapolate_warp_point(at, row, col, point, grid_row, grid_col);
+        }
+
+        let cell_x = grid_row as usize;
+        let cell_y = grid_col as usize;
+        let fraction_x = grid_row - cell_x as f32;
+        let fraction_y = grid_col - cell_y as f32;
+
+        let corner_10 = at(cell_x + 1, cell_y);
+        let corner_01 = at(cell_x, cell_y + 1);
+
+        let output = if fraction_x + fraction_y < 1.0 {
+            let corner_00 = at(cell_x, cell_y);
+            [
+                corner_00[0] * (1.0 - fraction_x - fraction_y)
+                    + corner_10[0] * fraction_x
+                    + corner_01[0] * fraction_y,
+                corner_00[1] * (1.0 - fraction_x - fraction_y)
+                    + corner_10[1] * fraction_x
+                    + corner_01[1] * fraction_y,
+            ]
+        } else {
+            let corner_11 = at(cell_x + 1, cell_y + 1);
+            [
+                corner_11[0] * (fraction_x - 1.0 + fraction_y)
+                    + corner_01[0] * (1.0 - fraction_x)
+                    + corner_10[0] * (1.0 - fraction_y),
+                corner_11[1] * (fraction_x - 1.0 + fraction_y)
+                    + corner_01[1] * (1.0 - fraction_x)
+                    + corner_10[1] * (1.0 - fraction_y),
+            ]
+        };
+
+        finite(output)
     }
-    let at = |x: usize, y: usize| grid[x + y * row_stride];
-
-    let normalized_x = point[0];
-    let normalized_y = point[1];
-    let grid_row = normalized_x * row as f32;
-    let grid_col = normalized_y * col as f32;
-
-    if grid_row < 0.0 || grid_col < 0.0 || row as f32 <= grid_row || col as f32 <= grid_col {
-        return extrapolate_warp_point(at, row, col, point, grid_row, grid_col);
-    }
-
-    let cell_x = grid_row as usize;
-    let cell_y = grid_col as usize;
-    let fraction_x = grid_row - cell_x as f32;
-    let fraction_y = grid_col - cell_y as f32;
-
-    let corner_10 = at(cell_x + 1, cell_y);
-    let corner_01 = at(cell_x, cell_y + 1);
-
-    let output = if fraction_x + fraction_y < 1.0 {
-        let corner_00 = at(cell_x, cell_y);
-        [
-            corner_00[0] * (1.0 - fraction_x - fraction_y)
-                + corner_10[0] * fraction_x
-                + corner_01[0] * fraction_y,
-            corner_00[1] * (1.0 - fraction_x - fraction_y)
-                + corner_10[1] * fraction_x
-                + corner_01[1] * fraction_y,
-        ]
-    } else {
-        let corner_11 = at(cell_x + 1, cell_y + 1);
-        [
-            corner_11[0] * (fraction_x - 1.0 + fraction_y)
-                + corner_01[0] * (1.0 - fraction_x)
-                + corner_10[0] * (1.0 - fraction_y),
-            corner_11[1] * (fraction_x - 1.0 + fraction_y)
-                + corner_01[1] * (1.0 - fraction_x)
-                + corner_10[1] * (1.0 - fraction_y),
-        ]
-    };
-
-    finite(output)
 }
 
 fn extrapolate_warp_point(
@@ -555,15 +603,21 @@ mod tests {
     #[test]
     fn identity_warp_grid_maps_points_unchanged() {
         let grid = unit_grid();
-        let inside = warp_map_point([0.25, 0.75], &grid, 1, 1).unwrap();
+        let inside = WarpGrid::new(&grid, 1, 1)
+            .unwrap()
+            .map([0.25, 0.75])
+            .unwrap();
         assert!((inside[0] - 0.25).abs() < 1e-5);
         assert!((inside[1] - 0.75).abs() < 1e-5);
 
-        let edge = warp_map_point([1.5, 0.5], &grid, 1, 1).unwrap();
+        let edge = WarpGrid::new(&grid, 1, 1).unwrap().map([1.5, 0.5]).unwrap();
         assert!((edge[0] - 1.5).abs() < 1e-5);
         assert!((edge[1] - 0.5).abs() < 1e-5);
 
-        let far = warp_map_point([7.0, -3.0], &grid, 1, 1).unwrap();
+        let far = WarpGrid::new(&grid, 1, 1)
+            .unwrap()
+            .map([7.0, -3.0])
+            .unwrap();
         assert!((far[0] - 7.0).abs() < 1e-5);
         assert!((far[1] + 3.0).abs() < 1e-5);
     }
@@ -571,7 +625,7 @@ mod tests {
     #[test]
     fn warp_grid_translates_points() {
         let grid = vec![10.0, 20.0, 11.0, 20.0, 10.0, 21.0, 11.0, 21.0];
-        let mapped = warp_map_point([0.5, 0.5], &grid, 1, 1).unwrap();
+        let mapped = WarpGrid::new(&grid, 1, 1).unwrap().map([0.5, 0.5]).unwrap();
         assert!((mapped[0] - 10.5).abs() < 1e-5);
         assert!((mapped[1] - 20.5).abs() < 1e-5);
     }

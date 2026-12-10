@@ -5,7 +5,7 @@
 //! Cubism 2 pivot selection and multi-linear blending rules so callers can
 //! evaluate those keyforms for the current parameter state.
 
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::Arc};
 
 /// Tolerance used by the Cubism 2 pivot lookup (the `GOSA` constant).
 const GOSA: f32 = 0.0001;
@@ -246,7 +246,7 @@ pub struct Moc2Drawable {
     pub(crate) blend_flags: u8,
     pub(crate) culling: bool,
     pub(crate) point_count: usize,
-    pub(crate) indices: Vec<u16>,
+    pub(crate) indices: Arc<[u16]>,
     pub(crate) uvs: Vec<f32>,
     pub(crate) pivots: Moc2PivotTable,
     pub(crate) positions: Vec<f32>,
@@ -558,13 +558,24 @@ impl Moc2PivotSample {
     ///
     /// `values` must contain `pivot_count * output.len()` entries.
     pub fn interpolate_points(&self, values: &[f32], output: &mut [f32]) -> Option<()> {
-        output.fill(0.0);
         let stride = output.len();
-        for corner in 0..self.weight_count() {
-            let offset = self.indices.get(corner)?.checked_mul(stride)?;
-            let slice = values.get(offset..offset.checked_add(stride)?)?;
-            let weight = self.weight(corner);
-            for (target, value) in output.iter_mut().zip(slice) {
+        let keyform = |index: usize| {
+            let offset = index.checked_mul(stride)?;
+            values.get(offset..offset.checked_add(stride)?)
+        };
+        let mut corners = self.corners();
+        let (index, weight) = corners.next()?;
+        let Some(first) = keyform(index) else {
+            output.fill(0.0);
+            return None;
+        };
+        // Start with the same sum as the other corners to keep the original
+        // signed-zero behavior without a separate clear of the whole buffer.
+        for (target, value) in output.iter_mut().zip(first) {
+            *target = 0.0 + value * weight;
+        }
+        for (index, weight) in corners {
+            for (target, value) in output.iter_mut().zip(keyform(index)?) {
                 *target += value * weight;
             }
         }
@@ -732,6 +743,27 @@ mod tests {
         assert_eq!(sample.indices(), &[1]);
         assert_eq!(sample.corner_count(), 1);
         assert_eq!(sample.interpolate_float(&[5.0, 7.0, 9.0]).unwrap(), 7.0);
+    }
+
+    #[test]
+    fn point_interpolation_keeps_the_accumulation_and_partial_output() {
+        let table = Moc2PivotTable::new(vec![dimension(0, &[0.0, 1.0])]).unwrap();
+        let mut output = [1.0, 1.0];
+        let exact = table.sample(&[0.0]).unwrap();
+        exact.interpolate_points(&[-0.0, 2.0], &mut output).unwrap();
+        assert_eq!(
+            output.map(f32::to_bits),
+            [0.0f32.to_bits(), 2.0f32.to_bits()]
+        );
+        let blended = table.sample(&[0.5]).unwrap();
+        assert!(
+            blended
+                .interpolate_points(&[2.0, 4.0], &mut output)
+                .is_none()
+        );
+        assert_eq!(output, [1.0, 2.0]);
+        assert!(blended.interpolate_points(&[2.0], &mut output).is_none());
+        assert_eq!(output, [0.0, 0.0]);
     }
 
     #[test]

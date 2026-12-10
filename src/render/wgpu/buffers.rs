@@ -5,7 +5,7 @@ use wgpu::util::DeviceExt;
 use crate::moc3::{Moc3DrawableBlendMode, Moc3DrawableMesh, Moc3DrawableVertex};
 use crate::render::common::{
     ClippingRect, DrawableInfo, DrawableVertex, draw_order_indices_from,
-    draw_order_indices_from_into, encode_indices, encode_vertices_from_drawable,
+    draw_order_indices_from_into, encode_vertices_from_drawable,
 };
 
 const GEOMETRY_STRIDE: usize = size_of::<Moc3DrawableVertex>();
@@ -40,6 +40,28 @@ pub fn packed_material_layout() -> wgpu::VertexBufferLayout<'static> {
 
 fn geometry_bytes(mesh: &Moc3DrawableMesh) -> &[u8] {
     bytemuck::cast_slice(mesh.vertices())
+}
+
+fn changed_geometry_range(previous: &[u8], next: &[u8]) -> Option<Range<usize>> {
+    if previous == next {
+        return None;
+    }
+    let (previous, _) = previous.as_chunks::<GEOMETRY_STRIDE>();
+    let (next, _) = next.as_chunks::<GEOMETRY_STRIDE>();
+    let first = previous
+        .iter()
+        .zip(next)
+        .position(|(a, b)| a != b)
+        .expect("different geometry has at least one changed vertex");
+    // Use one range per dirty drawable, skipping unchanged ends without
+    // introducing more queue writes for edits within the drawable.
+    let suffix = previous[first + 1..]
+        .iter()
+        .zip(&next[first + 1..])
+        .rev()
+        .take_while(|(a, b)| a == b)
+        .count();
+    Some(first * GEOMETRY_STRIDE..(next.len() - suffix) * GEOMETRY_STRIDE)
 }
 
 fn material_record(mesh: &Moc3DrawableMesh) -> [u8; MATERIAL_STRIDE] {
@@ -334,24 +356,50 @@ struct PackedGeometryLayout {
     index_count: u32,
 }
 
+fn create_mapped_buffer(
+    device: &wgpu::Device,
+    label: &'static str,
+    size: u64,
+    usage: wgpu::BufferUsages,
+    write: impl FnOnce(&mut wgpu::BufferViewMut),
+) -> wgpu::Buffer {
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some(label),
+        size,
+        usage,
+        mapped_at_creation: true,
+    });
+    {
+        let mut mapped = buffer.get_mapped_range_mut(..).unwrap();
+        write(&mut mapped);
+    }
+    buffer.unmap();
+    buffer
+}
+
 #[derive(Default)]
-struct UploadSpan(Range<usize>);
+struct UploadSpan {
+    bytes: Range<usize>,
+    contiguous_end: usize,
+}
 
 impl UploadSpan {
     fn include(
         &mut self,
-        range: Range<usize>,
+        dirty: Range<usize>,
+        drawable: Range<usize>,
         queue: &wgpu::Queue,
         buffer: &wgpu::Buffer,
         bytes: &[u8],
         stats: &mut UploadStats,
     ) {
-        if !self.0.is_empty() && self.0.end == range.start {
-            self.0.end = range.end;
+        if !self.bytes.is_empty() && self.contiguous_end == drawable.start {
+            self.bytes.end = dirty.end;
         } else {
             self.flush(queue, buffer, bytes, stats);
-            self.0 = range;
+            self.bytes = dirty;
         }
+        self.contiguous_end = drawable.end;
     }
 
     fn flush(
@@ -364,11 +412,11 @@ impl UploadSpan {
         write_upload(
             queue,
             buffer,
-            self.0.start as u64,
-            &bytes[self.0.clone()],
+            self.bytes.start as u64,
+            &bytes[self.bytes.clone()],
             stats,
         );
-        self.0 = 0..0;
+        self.bytes = 0..0;
     }
 }
 
@@ -551,65 +599,83 @@ impl WgpuMeshBuffers {
             return None;
         }
 
-        let mut vertex_bytes = Vec::new();
-        let mut index_bytes = Vec::new();
-        let mut material_bytes = Vec::new();
-        vertex_bytes.try_reserve_exact(vertex_byte_len).ok()?;
-        index_bytes.try_reserve_exact(index_byte_len).ok()?;
-        material_bytes.try_reserve_exact(material_byte_len).ok()?;
-
-        for (mesh, layout) in meshes.iter().zip(&layouts) {
-            material_bytes.extend_from_slice(&material_record(mesh));
-            if layout.vertex_range.start == vertex_bytes.len() as u64 {
-                vertex_bytes.extend_from_slice(geometry_bytes(mesh));
-            }
-            if layout.index_range.start == index_bytes.len() as u64 {
-                index_bytes.extend_from_slice(bytemuck::cast_slice(mesh.indices()));
-            }
-        }
-
-        let empty_contents = [0u8; 4];
-        let vertex_contents: &[u8] = if vertex_bytes.is_empty() {
-            &empty_contents
+        let mut packed_upload = if static_geometry {
+            None
         } else {
-            &vertex_bytes
+            let mut geometry = Vec::new();
+            let mut materials = Vec::new();
+            geometry.try_reserve_exact(vertex_byte_len).ok()?;
+            materials.try_reserve_exact(material_byte_len).ok()?;
+            Some(PackedUpload {
+                geometry,
+                materials,
+            })
         };
-        let index_contents: &[u8] = if index_bytes.is_empty() {
-            &empty_contents
+        let vertex_usage = if static_geometry {
+            wgpu::BufferUsages::VERTEX
         } else {
-            &index_bytes
+            wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST
         };
-        let vertex_buffer = Arc::new(device.create_buffer_init(
-            &wgpu::util::BufferInitDescriptor {
-                label: Some("live2d.packed.vertices"),
-                contents: vertex_contents,
-                usage: if static_geometry {
-                    wgpu::BufferUsages::VERTEX
-                } else {
-                    wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST
-                },
+        // Initialize immutable streams directly in the mapping. Animated
+        // vertex and material streams also keep a CPU copy for dirty checks.
+        let vertex_buffer = Arc::new(create_mapped_buffer(
+            device,
+            "live2d.packed.vertices",
+            vertex_buffer_size,
+            vertex_usage,
+            |mapped| {
+                let mut end = 0;
+                for (mesh, layout) in meshes.iter().zip(&layouts) {
+                    let range = &layout.vertex_range;
+                    if range.start == end && !range.is_empty() {
+                        let bytes = geometry_bytes(mesh);
+                        mapped
+                            .slice(range.start as usize..range.end as usize)
+                            .copy_from_slice(bytes);
+                        if let Some(upload) = &mut packed_upload {
+                            upload.geometry.extend_from_slice(bytes);
+                        }
+                        end = range.end;
+                    }
+                }
             },
         ));
-        let index_buffer = Arc::new(
-            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("live2d.packed.indices"),
-                contents: index_contents,
-                usage: wgpu::BufferUsages::INDEX,
-            }),
+        let index_buffer = Arc::new(create_mapped_buffer(
+            device,
+            "live2d.packed.indices",
+            index_buffer_size,
+            wgpu::BufferUsages::INDEX,
+            |mapped| {
+                let mut end = 0;
+                for (mesh, layout) in meshes.iter().zip(&layouts) {
+                    let range = &layout.index_range;
+                    if range.start == end && !range.is_empty() {
+                        mapped
+                            .slice(range.start as usize..range.end as usize)
+                            .copy_from_slice(bytemuck::cast_slice(mesh.indices()));
+                        end = range.end;
+                    }
+                }
+            },
+        ));
+        let material_buffer = create_mapped_buffer(
+            device,
+            "live2d.packed.materials",
+            material_buffer_size,
+            vertex_usage,
+            |mapped| {
+                for (index, mesh) in meshes.iter().enumerate() {
+                    let start = index * MATERIAL_STRIDE;
+                    let record = material_record(mesh);
+                    mapped
+                        .slice(start..start + MATERIAL_STRIDE)
+                        .copy_from_slice(&record);
+                    if let Some(upload) = &mut packed_upload {
+                        upload.materials.extend_from_slice(&record);
+                    }
+                }
+            },
         );
-        let material_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("live2d.packed.materials"),
-            contents: if material_bytes.is_empty() {
-                &empty_contents
-            } else {
-                &material_bytes
-            },
-            usage: if static_geometry {
-                wgpu::BufferUsages::VERTEX
-            } else {
-                wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST
-            },
-        });
         let drawables = layouts
             .into_iter()
             .zip(meshes)
@@ -661,10 +727,7 @@ impl WgpuMeshBuffers {
             has_instance_candidates,
             render_order_seen: Vec::with_capacity(drawables.len()),
             vertex_upload_bytes: Vec::new(),
-            packed_upload: (!static_geometry).then_some(PackedUpload {
-                geometry: vertex_bytes,
-                materials: material_bytes,
-            }),
+            packed_upload,
             drawables,
             draw_order_indices,
             packed_vertex_buffer: Some(vertex_buffer),
@@ -800,10 +863,12 @@ impl WgpuMeshBuffers {
                         drawable.vertex_range.start as usize..drawable.vertex_range.end as usize;
                     let next = geometry_bytes(mesh);
                     let cached = &mut upload.geometry[range.clone()];
-                    let geometry_dirty = cached != next;
-                    if geometry_dirty {
-                        cached.copy_from_slice(next);
+                    let dirty_range = changed_geometry_range(cached, next);
+                    let geometry_dirty = dirty_range.is_some();
+                    if let Some(dirty) = dirty_range {
+                        cached[dirty.clone()].copy_from_slice(&next[dirty.clone()]);
                         geometry_span.include(
+                            range.start + dirty.start..range.start + dirty.end,
                             range,
                             queue,
                             &drawable.vertex_buffer,
@@ -820,6 +885,7 @@ impl WgpuMeshBuffers {
                     if material_dirty {
                         upload.materials[range.clone()].copy_from_slice(&record);
                         material_span.include(
+                            range.clone(),
                             range,
                             queue,
                             self.packed_material_buffer.as_ref().unwrap(),
@@ -1038,7 +1104,7 @@ pub fn create_wgpu_drawable_buffers(
 ) -> Option<WgpuDrawableBuffers> {
     let mut vertex_bytes = Vec::new();
     encode_vertices_from_drawable(mesh, &mut vertex_bytes);
-    let index_bytes = encode_indices(mesh.indices());
+    let index_bytes = bytemuck::cast_slice(mesh.indices());
     let vertex_count = u32::try_from(mesh.vertices().len()).ok()?;
     let index_count = u32::try_from(mesh.indices().len()).ok()?;
 
@@ -1049,7 +1115,7 @@ pub fn create_wgpu_drawable_buffers(
     });
     let index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("live2d.drawable.indices"),
-        contents: &index_bytes,
+        contents: index_bytes,
         usage: wgpu::BufferUsages::INDEX,
     });
 
@@ -1177,7 +1243,7 @@ mod packed_tests {
         assert_eq!(sparse.material_uploads(), 2);
         assert_eq!(
             sparse.uploaded_bytes(),
-            3 * GEOMETRY_STRIDE + 2 * MATERIAL_STRIDE
+            GEOMETRY_STRIDE + 2 * MATERIAL_STRIDE
         );
         assert!(sparse.bounds_changed());
         assert_eq!(
@@ -1187,6 +1253,13 @@ mod packed_tests {
                 .upload_calls(),
             0
         );
+
+        meshes[1].vertices_mut()[1].set_position([0.3, -0.7]);
+        meshes[2].vertices_mut()[1].set_position([0.2, -0.7]);
+        let neighbors = buffers.update_drawables(&queue, &meshes).unwrap();
+        assert_eq!(neighbors.geometry_uploads(), 2);
+        assert_eq!(neighbors.upload_calls(), 1);
+        assert_eq!(neighbors.uploaded_bytes(), 4 * GEOMETRY_STRIDE);
     }
 
     #[test]
@@ -1215,11 +1288,11 @@ mod packed_tests {
             0
         );
 
-        meshes[0].vertices_mut()[0].set_position([0.5, 0.25]);
+        meshes[0].vertices_mut()[1].set_position([0.5, 0.25]);
         let update = buffers.update_drawables(&queue, &meshes).unwrap();
         assert_eq!(update.geometry_uploads(), 1);
         assert_eq!(update.material_uploads(), 0);
-        assert_eq!(update.uploaded_bytes(), 3 * 16);
+        assert_eq!(update.uploaded_bytes(), GEOMETRY_STRIDE);
         assert_eq!(update.upload_calls(), 1);
         assert!(update.bounds_changed());
     }

@@ -71,7 +71,7 @@ impl DefaultModel {
 pub struct DecodedTexture {
     width: u32,
     height: u32,
-    rgba: Vec<u8>,
+    rgba: Arc<Vec<u8>>,
 }
 
 impl DecodedTexture {
@@ -94,7 +94,7 @@ impl DecodedTexture {
         Self {
             width,
             height,
-            rgba,
+            rgba: Arc::new(rgba),
         }
     }
 

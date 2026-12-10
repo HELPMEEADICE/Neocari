@@ -95,13 +95,14 @@ impl Moc3ArtMeshInfo {
 /// copied into the drawable. Keep only these bindings in a running model.
 #[derive(Debug, Copy, Clone)]
 pub(crate) struct Moc3MeshBinding {
-    pub(super) glued: bool,
+    pub(super) pose_dirty: bool,
+    pub(super) glue_component: u16,
     /// Evaluated mesh opacity before the owner part's opacity is applied.
     pub(crate) opacity: f32,
     pub(super) enabled: bool,
     pub(super) band: i32,
     pub(super) parent: i32,
-    pub(super) render_order: i32,
+    pub(crate) render_order: i32,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -328,7 +329,8 @@ impl Moc3ArtMeshes {
 
     pub(crate) fn mesh_binding(&self, index: usize) -> Option<Moc3MeshBinding> {
         Some(Moc3MeshBinding {
-            glued: false,
+            pose_dirty: false,
+            glue_component: super::glues::NO_GLUE_COMPONENT,
             opacity: 1.0,
             enabled: self.art_mesh_is_enabled(index)?,
             band: self.art_mesh_keyform_binding_band_index(index)?,

@@ -1,4 +1,7 @@
-use crate::{Result, core::compute_keyform_axis_interval};
+use crate::{
+    Result,
+    core::{Vector2, compute_keyform_axis_interval},
+};
 
 use super::{
     Moc3CountInfo, Moc3Header, Moc3SectionOffsets,
@@ -33,15 +36,44 @@ pub struct Moc3KeyformBindings {
 
 #[derive(Debug, Copy, Clone, PartialEq)]
 pub(crate) struct Moc3KeyformSlot {
-    pub(super) local_index: usize,
-    pub(super) global_index: Option<usize>,
+    pub(super) keyform_index: usize,
     pub(super) weight: f32,
+    pub(super) is_blend_shape: bool,
 }
 
 impl Moc3KeyformSlot {
     pub(super) fn index(self, begin: usize) -> Option<usize> {
-        self.global_index
-            .or_else(|| begin.checked_add(self.local_index))
+        if self.is_blend_shape {
+            Some(self.keyform_index)
+        } else {
+            begin.checked_add(self.keyform_index)
+        }
+    }
+
+    pub(super) fn accumulate_positions(
+        self,
+        target: &mut [Vector2],
+        source: &[[f32; 2]],
+        first: bool,
+    ) -> Option<()> {
+        if target.len() != source.len() {
+            return None;
+        }
+        let weight = self.weight;
+        if first {
+            // Preserve the initial addition to positive zero, even for -0.0.
+            for (target, source) in target.iter_mut().zip(source) {
+                *target = Vector2::new(0.0 + source[0] * weight, 0.0 + source[1] * weight);
+            }
+        } else {
+            for (target, source) in target.iter_mut().zip(source) {
+                *target = Vector2::new(
+                    target.x() + source[0] * weight,
+                    target.y() + source[1] * weight,
+                );
+            }
+        }
+        Some(())
     }
 }
 
@@ -204,7 +236,7 @@ impl Moc3KeyformBindings {
         self.keyform_slots(band_index, keyform_count, &self.parameter_default_values)?
             .into_iter()
             .max_by(|left, right| left.weight.total_cmp(&right.weight))
-            .map(|slot| slot.local_index)
+            .map(|slot| slot.keyform_index)
     }
 
     pub(super) fn keyform_slots(
@@ -230,9 +262,9 @@ impl Moc3KeyformBindings {
         }
         slots.clear();
         slots.push(Moc3KeyformSlot {
-            local_index: 0,
-            global_index: None,
+            keyform_index: 0,
             weight: 1.0,
+            is_blend_shape: false,
         });
         if keyform_count == 1 || band_index < 0 {
             return Some(());
@@ -256,7 +288,7 @@ impl Moc3KeyformBindings {
             }
             if t == 0.0 {
                 for slot in &mut *slots {
-                    slot.local_index += offset;
+                    slot.keyform_index += offset;
                 }
             } else {
                 // Each new axis is the next mask bit. Keep every left branch
@@ -268,16 +300,16 @@ impl Moc3KeyformBindings {
                 slots.reserve(count);
                 for index in 0..count {
                     let mut right = slots[index];
-                    slots[index].local_index += offset;
+                    slots[index].keyform_index += offset;
                     slots[index].weight *= 1.0 - t;
-                    right.local_index += offset + stride;
+                    right.keyform_index += offset + stride;
                     right.weight *= t;
                     slots.push(right);
                 }
             }
             stride = next_stride;
         }
-        (slots.last()?.local_index < keyform_count).then_some(())
+        (slots.last()?.keyform_index < keyform_count).then_some(())
     }
 
     fn band_keyform_bindings(&self, band_index: i32) -> Option<&[i32]> {
@@ -384,7 +416,7 @@ mod tests {
                 let expected = expand_keyform_runtime_slots(&axes);
                 assert_eq!(slots.len(), expected.len());
                 for (actual, expected) in slots.iter().zip(expected) {
-                    assert_eq!(actual.local_index, expected.flat_index());
+                    assert_eq!(actual.keyform_index, expected.flat_index());
                     assert_eq!(actual.weight.to_bits(), expected.weight().to_bits());
                 }
             }

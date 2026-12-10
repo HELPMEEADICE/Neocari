@@ -216,12 +216,12 @@ impl WgpuLive2dRenderer {
                 drawable_index: index,
                 mask_count: drawable.masks().len(),
             })?;
-            let context = resources.context_for_drawable(index).ok_or(
+            let (context_index, context) = resources.indexed_context_for_drawable(index).ok_or(
                 WgpuRenderError::MissingClippingContext {
                     drawable_index: index,
                 },
             )?;
-            Some((resources.drawable_context_indices[index], context, mask))
+            Some((context_index, context, mask))
         } else {
             None
         };
@@ -239,12 +239,12 @@ impl WgpuLive2dRenderer {
             state.pipeline = Some((blend, masked));
         }
         if let Some((context_index, context, mask)) = context
-            && state.clipping_context != context_index
+            && state.clipping_context != Some(context_index)
         {
             state.flush(pass, buffers);
             pass.set_bind_group(2, mask, &[]);
             pass.set_bind_group(3, context.clip_params().bind_group(), &[]);
-            state.clipping_context = context_index;
+            state.clipping_context = Some(context_index);
         }
         if !state.bound_buffers {
             pass.set_bind_group(1, transform.bind_group(), &[]);

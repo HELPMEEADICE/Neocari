@@ -50,8 +50,13 @@ fn ren_preserves_nested_groups_and_authored_composition() {
             .iter()
             .any(|g| g.blend.color == Color::Multiply)
     );
+    let mut reused = plan;
+    let nodes = reused.nodes.as_ptr();
     model.runtime_mut().set_parameter("ParamHologram", 1.0);
     model.runtime_mut().update_meshes().unwrap();
+    model.runtime().update_render_plan(&mut reused).unwrap();
+    assert_eq!(reused, model.runtime().render_plan().unwrap());
+    assert_eq!(nodes, reused.nodes.as_ptr());
     for index in [94, 95, 98] {
         assert_eq!(
             model.runtime().meshes()[index].opacity(),

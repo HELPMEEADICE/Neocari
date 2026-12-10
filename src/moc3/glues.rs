@@ -4,7 +4,7 @@ use crate::{
 };
 
 use super::{
-    Moc3CountInfo, Moc3DrawableMesh, Moc3DrawableVertex, Moc3Header, Moc3KeyformBindings,
+    Moc3CountInfo, Moc3DrawableMesh, Moc3Header, Moc3KeyformBindings, Moc3MeshBinding,
     Moc3SectionOffsets,
     parse::{
         invalid_moc3, read_f32_section, read_i32_section, read_u16_section, to_usize,
@@ -35,6 +35,46 @@ pub struct Moc3Glues {
     info_weights: Vec<f32>,
     info_position_indices: Vec<u16>,
     keyform_intensities: Vec<f32>,
+}
+
+/// A glue can consume vertices already modified by an earlier glue. Rebuild
+/// and replay each affected connected component in the original glue order.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct Moc3GlueUpdate {
+    glue_components: Vec<u16>,
+    dirty: Vec<bool>,
+}
+
+pub(super) const NO_GLUE_COMPONENT: u16 = u16::MAX;
+const NO_GLUE_ROOT: usize = usize::MAX;
+
+impl Moc3GlueUpdate {
+    pub(super) fn has_components(&self) -> bool {
+        !self.dirty.is_empty()
+    }
+
+    pub(super) fn mark_mesh_dirty(&mut self, binding: &Moc3MeshBinding) {
+        if binding.glue_component != NO_GLUE_COMPONENT {
+            self.dirty[usize::from(binding.glue_component)] = true;
+        }
+    }
+
+    pub(super) fn mesh_is_dirty(&self, binding: &Moc3MeshBinding) -> bool {
+        let component = binding.glue_component;
+        component != NO_GLUE_COMPONENT && self.dirty[usize::from(component)]
+    }
+}
+
+fn glue_root(parents: &mut [usize], mut index: usize) -> usize {
+    if parents[index] == NO_GLUE_ROOT {
+        parents[index] = index;
+    }
+    while parents[index] != index {
+        let parent = parents[index];
+        parents[index] = parents[parent];
+        index = parent;
+    }
+    index
 }
 
 impl Moc3Glues {
@@ -187,19 +227,68 @@ impl Moc3Glues {
         self.binding_indices.is_empty()
     }
 
-    pub(crate) fn mark_mesh_bindings(&self, bindings: &mut [super::Moc3MeshBinding]) {
-        for &index in self
-            .art_mesh_indices_a
-            .iter()
-            .chain(&self.art_mesh_indices_b)
-        {
-            if let Some(binding) = usize::try_from(index)
-                .ok()
-                .and_then(|i| bindings.get_mut(i))
+    pub(crate) fn update_state(&self, meshes: &mut [Moc3MeshBinding]) -> Moc3GlueUpdate {
+        if self.is_empty() {
+            return Moc3GlueUpdate::default();
+        }
+
+        let mesh_count = meshes.len();
+        let mut roots = vec![NO_GLUE_ROOT; mesh_count];
+        let endpoints = (0..self.len()).map(|index| {
+            let a = self.art_mesh_indices_a[index] as usize;
+            let b = self.art_mesh_indices_b[index] as usize;
+            (self.info_counts[index] > 0 && a < mesh_count && b < mesh_count).then_some((a, b))
+        });
+        for (a, b) in endpoints.clone().flatten() {
+            let root_a = glue_root(&mut roots, a);
+            let root_b = glue_root(&mut roots, b);
+            roots[root_b] = root_a;
+        }
+        let mut component_count = 0;
+        for (index, &root) in roots.iter().enumerate() {
+            if root == index {
+                // Extremely large models can conservatively replay disconnected
+                // components together once the compact index space is full.
+                let component = component_count.min(usize::from(NO_GLUE_COMPONENT - 1));
+                meshes[index].glue_component = component as u16;
+                component_count = component + 1;
+            }
+        }
+        for index in 0..meshes.len() {
+            if roots[index] != NO_GLUE_ROOT {
+                let root = glue_root(&mut roots, index);
+                meshes[index].glue_component = meshes[root].glue_component;
+            }
+        }
+        let glue_components = endpoints
+            .map(|edge| edge.map_or(NO_GLUE_COMPONENT, |(a, _)| meshes[a].glue_component))
+            .collect();
+        Moc3GlueUpdate {
+            glue_components,
+            dirty: vec![false; component_count],
+        }
+    }
+
+    pub(super) fn mark_dirty_components(
+        &self,
+        state: &mut Moc3GlueUpdate,
+        bindings: &Moc3KeyformBindings,
+        values: &[f32],
+        previous: Option<&[u32]>,
+    ) {
+        state.dirty.fill(false);
+        for (index, &component) in state.glue_components.iter().enumerate() {
+            let dirty = state.dirty.get_mut(usize::from(component));
+            if let Some(dirty) = dirty
+                && !*dirty
+                && bindings.pose_changed(
+                    self.binding_indices[index],
+                    super::blend_shapes::BlendTarget::Glue(index),
+                    values,
+                    previous,
+                )
             {
-                // Glue modifies the final vertices in place. Rebuild both ends
-                // from their unglued poses before applying this frame's glue.
-                binding.glued = true;
+                *dirty = true;
             }
         }
     }
@@ -210,7 +299,7 @@ impl Moc3Glues {
         bindings: &Moc3KeyformBindings,
         parameter_values: &[f32],
     ) -> Option<()> {
-        self.apply_with_slots(meshes, bindings, parameter_values, &mut Vec::new())
+        self.apply_with_slots(meshes, bindings, parameter_values, &mut Vec::new(), None)
     }
 
     pub(crate) fn apply_with_slots(
@@ -219,8 +308,15 @@ impl Moc3Glues {
         bindings: &Moc3KeyformBindings,
         parameter_values: &[f32],
         slots: &mut Vec<super::keyform_bindings::Moc3KeyformSlot>,
+        update: Option<&Moc3GlueUpdate>,
     ) -> Option<()> {
         for index in 0..self.len() {
+            if update.is_some_and(|state| {
+                let component = state.glue_components[index];
+                state.dirty.get(usize::from(component)) == Some(&false)
+            }) {
+                continue;
+            }
             let info_count = usize::try_from(*self.info_counts.get(index)?).ok()?;
             if info_count == 0 {
                 continue;
@@ -286,24 +382,25 @@ fn apply_glue_to_mesh_pair(
     }
 
     let (mesh_a, mesh_b) = mutable_pair(meshes, mesh_a, mesh_b)?;
+    let vertices_a = mesh_a.vertices_mut();
+    let vertices_b = mesh_b.vertices_mut();
+    let (pairs, _) = position_indices.as_chunks::<2>();
+    let (weights, _) = weights.as_chunks::<2>();
 
-    for pair in (0..position_indices.len()).step_by(2) {
-        let index_a = usize::from(*position_indices.get(pair)?);
-        let index_b = usize::from(*position_indices.get(pair + 1)?);
-        let weight_a = *weights.get(pair)?;
-        let weight_b = *weights.get(pair + 1)?;
-
-        let vertex_a = *mesh_a.vertices().get(index_a)?;
-        let vertex_b = *mesh_b.vertices().get(index_b)?;
+    for (&[index_a, index_b], &[weight_a, weight_b]) in pairs.iter().zip(weights) {
+        let vertex_a = vertices_a.get_mut(usize::from(index_a))?;
+        let vertex_b = vertices_b.get_mut(usize::from(index_b))?;
+        let [ax, ay] = vertex_a.position();
+        let [bx, by] = vertex_b.position();
         let (position_a, position_b) = affect_art_mesh_pair(
-            vertex_position(vertex_a),
-            vertex_position(vertex_b),
+            Vector2::new(ax, ay),
+            Vector2::new(bx, by),
             weight_a,
             weight_b,
             intensity,
         );
-        mesh_a.vertices_mut()[index_a] = vertex_with_position(vertex_a, position_a);
-        mesh_b.vertices_mut()[index_b] = vertex_with_position(vertex_b, position_b);
+        vertex_a.set_position([position_a.x(), position_a.y()]);
+        vertex_b.set_position([position_b.x(), position_b.y()]);
     }
 
     Some(())
@@ -319,10 +416,79 @@ fn mutable_pair<T>(slice: &mut [T], a: usize, b: usize) -> Option<(&mut T, &mut 
     }
 }
 
-fn vertex_position(vertex: Moc3DrawableVertex) -> Vector2 {
-    Vector2::new(vertex.position()[0], vertex.position()[1])
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::moc3::Moc3DrawableVertex;
 
-fn vertex_with_position(vertex: Moc3DrawableVertex, position: Vector2) -> Moc3DrawableVertex {
-    Moc3DrawableVertex::new([position.x(), position.y()], vertex.uv())
+    #[test]
+    fn replay_keeps_glue_order_and_leaves_disconnected_components_unchanged() {
+        let bytes = std::fs::read("assets/models/Hiyori/Hiyori.moc3").unwrap();
+        let bindings = Moc3KeyformBindings::parse(&bytes).unwrap();
+        let values = bindings.parameter_default_values();
+        let previous: Vec<_> = values.iter().map(|v| v.to_bits()).collect();
+        let glues = Moc3Glues::from_parts(
+            vec![-1; 3],
+            vec![0; 3],
+            vec![1; 3],
+            vec![0, 3, 1],
+            vec![1, 4, 2],
+            vec![0, 2, 4],
+            vec![2; 3],
+            vec![0.25; 6],
+            vec![0; 6],
+            vec![1.0],
+        )
+        .unwrap();
+        let original: Vec<_> = (0..5)
+            .map(|i| {
+                Moc3DrawableMesh::from_parts(
+                    0,
+                    0,
+                    1.0,
+                    0.0,
+                    vec![Moc3DrawableVertex::new([i as f32, 0.0], [0.0; 2])],
+                    vec![0; 3],
+                    Vec::new(),
+                )
+            })
+            .collect();
+
+        let mut sparse = original.clone();
+        glues.apply(&mut sparse, &bindings, values).unwrap();
+        let mut full = original;
+        full[2].vertices_mut()[0].set_position([7.0, 0.0]);
+
+        let mut mesh_bindings = vec![
+            Moc3MeshBinding {
+                pose_dirty: false,
+                glue_component: NO_GLUE_COMPONENT,
+                opacity: 1.0,
+                enabled: true,
+                band: -1,
+                parent: -1,
+                render_order: 0,
+            };
+            full.len()
+        ];
+        let mut state = glues.update_state(&mut mesh_bindings);
+        glues.mark_dirty_components(&mut state, &bindings, values, Some(&previous));
+        state.mark_mesh_dirty(&mesh_bindings[2]);
+        for ((target, source), binding) in sparse.iter_mut().zip(&full).zip(&mesh_bindings) {
+            if state.mesh_is_dirty(binding) {
+                *target = source.clone();
+            }
+        }
+        glues
+            .apply_with_slots(
+                &mut sparse,
+                &bindings,
+                values,
+                &mut Vec::new(),
+                Some(&state),
+            )
+            .unwrap();
+        glues.apply(&mut full, &bindings, values).unwrap();
+        assert_eq!(sparse, full);
+    }
 }

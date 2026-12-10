@@ -179,20 +179,20 @@ impl WgpuLive2dRenderer {
 }
 
 fn expand_rgba_row(color: png::ColorType, source: &[u8], output: &mut [u8]) {
-    let pixels = output.chunks_exact_mut(4);
+    let (pixels, _) = output.as_chunks_mut::<4>();
     match color {
         png::ColorType::Rgb => {
-            for (rgba, rgb) in pixels.zip(source.chunks_exact(3)) {
+            for (rgba, rgb) in pixels.iter_mut().zip(source.as_chunks::<3>().0) {
                 rgba.copy_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
             }
         }
         png::ColorType::Grayscale => {
-            for (rgba, &gray) in pixels.zip(source) {
+            for (rgba, &gray) in pixels.iter_mut().zip(source) {
                 rgba.copy_from_slice(&[gray, gray, gray, 255]);
             }
         }
         png::ColorType::GrayscaleAlpha => {
-            for (rgba, gray_alpha) in pixels.zip(source.chunks_exact(2)) {
+            for (rgba, gray_alpha) in pixels.iter_mut().zip(source.as_chunks::<2>().0) {
                 let gray = gray_alpha[0];
                 rgba.copy_from_slice(&[gray, gray, gray, gray_alpha[1]]);
             }

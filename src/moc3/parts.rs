@@ -124,22 +124,22 @@ impl Moc3Parts {
         false
     }
 
-    pub(crate) fn slots(
+    pub(crate) fn slots_into(
         &self,
         index: usize,
         bindings: &Moc3KeyformBindings,
         values: &[f32],
-    ) -> Option<(usize, Vec<super::keyform_bindings::Moc3KeyformSlot>, bool)> {
+        slots: &mut Vec<super::Moc3KeyformSlot>,
+    ) -> Option<(usize, bool)> {
         let band = *self.keyform_binding_band_indices.get(index)?;
         let count = usize::try_from(*self.keyform_counts.get(index)?).ok()?;
         let begin = usize::try_from(*self.keyform_begin_indices.get(index)?).ok()?;
-        let mut slots = bindings.keyform_slots(band, count, values)?;
+        bindings.keyform_slots_into(band, count, values, slots)?;
         bindings
             .blend_shapes
-            .append_part_slots(index, values, &mut slots)?;
+            .append_part_slots(index, values, slots)?;
         Some((
             begin,
-            slots,
             self.is_visible(index) && bindings.band_is_in_range(band, values)?,
         ))
     }
@@ -154,20 +154,31 @@ impl Moc3Parts {
         bindings: &Moc3KeyformBindings,
         parameter_values: &[f32],
     ) -> Option<f32> {
+        self.opacity_with_slots(part_index, bindings, parameter_values, &mut Vec::new())
+    }
+
+    pub(crate) fn opacity_with_slots(
+        &self,
+        part_index: usize,
+        bindings: &Moc3KeyformBindings,
+        parameter_values: &[f32],
+        slots: &mut Vec<super::Moc3KeyformSlot>,
+    ) -> Option<f32> {
         let keyform_count = usize::try_from(*self.keyform_counts.get(part_index)?).ok()?;
         if keyform_count == 0 {
             return Some(1.0);
         }
         let begin = usize::try_from(*self.keyform_begin_indices.get(part_index)?).ok()?;
-        let slots = bindings.keyform_slots(
+        bindings.keyform_slots_into(
             *self.keyform_binding_band_indices.get(part_index)?,
             keyform_count,
             parameter_values,
+            slots,
         )?;
 
         let mut opacity = 0.0f32;
         for slot in slots {
-            let keyform_index = begin.checked_add(slot.local_index)?;
+            let keyform_index = begin.checked_add(slot.keyform_index)?;
             opacity += *self.keyform_opacities.get(keyform_index)? * slot.weight;
         }
         Some(opacity)
@@ -180,6 +191,25 @@ impl Moc3Parts {
         parameter_values: &[f32],
     ) -> Option<f32> {
         self.draw_order_with_slots(part_index, bindings, parameter_values, &mut Vec::new())
+    }
+
+    pub(crate) fn draw_order_changed(
+        &self,
+        index: usize,
+        bindings: &Moc3KeyformBindings,
+        values: &[f32],
+        previous: Option<&[u32]>,
+    ) -> bool {
+        self.keyform_binding_band_indices
+            .get(index)
+            .is_none_or(|&band| {
+                bindings.pose_changed(
+                    band,
+                    super::blend_shapes::BlendTarget::Part(index),
+                    values,
+                    previous,
+                )
+            })
     }
 
     pub(crate) fn draw_order_with_slots(

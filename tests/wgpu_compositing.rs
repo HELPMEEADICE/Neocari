@@ -105,50 +105,59 @@ fn render_with_textures(
         view_formats: &[],
     });
     let view = target.create_view(&Default::default());
+    let has_masks = !clipping.contexts().is_empty();
+    let image_size = 256 * 8;
     let buffer = device.create_buffer(&wgpu::BufferDescriptor {
         label: None,
-        size: 256 * 8,
+        size: image_size * if has_masks { 2 } else { 1 },
         usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
         mapped_at_creation: false,
     });
-    let mut encoder = device.create_command_encoder(&Default::default());
-    let stats = renderer
-        .encode_model(
-            device,
-            &mut encoder,
-            resources,
-            WgpuModelFrame {
-                plan,
-                meshes: &meshes,
-                textures,
-                clipping: &clipping,
-                mask_target: &mask,
-                transform: &transform,
+    let copy_pixels = |encoder: &mut wgpu::CommandEncoder, offset| {
+        encoder.copy_texture_to_buffer(
+            target.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset,
+                    bytes_per_row: Some(256),
+                    rows_per_image: Some(8),
+                },
             },
-            WgpuModelTarget {
-                view: &view,
+            wgpu::Extent3d {
                 width: 8,
                 height: 8,
-                load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                depth_or_array_layers: 1,
             },
-        )
+        );
+    };
+    let mut encoder = device.create_command_encoder(&Default::default());
+    let frame = WgpuModelFrame {
+        plan,
+        meshes: &meshes,
+        textures,
+        clipping: &clipping,
+        mask_target: &mask,
+        transform: &transform,
+    };
+    let target_view = || WgpuModelTarget {
+        view: &view,
+        width: 8,
+        height: 8,
+        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+    };
+    let mut stats = renderer
+        .encode_model(device, &mut encoder, resources, frame, target_view())
         .unwrap();
-    encoder.copy_texture_to_buffer(
-        target.as_image_copy(),
-        wgpu::TexelCopyBufferInfo {
-            buffer: &buffer,
-            layout: wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(256),
-                rows_per_image: Some(8),
-            },
-        },
-        wgpu::Extent3d {
-            width: 8,
-            height: 8,
-            depth_or_array_layers: 1,
-        },
-    );
+    if has_masks {
+        copy_pixels(&mut encoder, image_size);
+        queue.submit([encoder.finish()]);
+        encoder = device.create_command_encoder(&Default::default());
+        stats = renderer
+            .encode_model_with_prepared_masks(device, &mut encoder, resources, frame, target_view())
+            .unwrap();
+    }
+    copy_pixels(&mut encoder, 0);
     queue.submit([encoder.finish()]);
     if !read {
         return (vec![], stats);
@@ -167,6 +176,13 @@ fn render_with_textures(
     let pixels = (0..8)
         .flat_map(|y| mapped[y * 256..y * 256 + 32].iter().copied())
         .collect();
+    if has_masks {
+        for y in 0..8 {
+            let start = y * 256;
+            let previous = image_size as usize + start;
+            assert_eq!(&mapped[start..start + 32], &mapped[previous..previous + 32]);
+        }
+    }
     (pixels, stats)
 }
 
@@ -355,6 +371,56 @@ fn cases(device: &wgpu::Device, queue: &wgpu::Queue, read: bool) {
         read,
     );
     assert!(empty.iter().all(|&byte| byte == 0));
+
+    // Draw into a new encoder using the atlas from the previous submission.
+    // The offscreen group still needs to render its own mask.
+    for (flags, inverted) in [(0, false), (1 << 3, true)] {
+        let clipped = Moc3DrawableMesh::from_parts(
+            1,
+            flags,
+            1.0,
+            0.0,
+            meshes[1].vertices().to_vec(),
+            meshes[1].indices().to_vec(),
+            vec![1],
+        );
+        let masked_meshes = [clipped, meshes[3].clone(), meshes[5].clone()];
+        plan.drawable_blends = vec![Default::default(); 3];
+        plan.nodes = vec![Node::Drawable(0)];
+        plan.offscreens.clear();
+        let (pixels, _) = render(
+            device,
+            queue,
+            &renderer,
+            &mut resources,
+            &masked_meshes,
+            &plan,
+            read,
+        );
+        assert_pixel(&pixels, if inverted { 6 } else { 1 }, [1.0, 0.0, 0.0, 1.0]);
+        assert_pixel(&pixels, if inverted { 1 } else { 6 }, [0.0; 4]);
+
+        plan.nodes = vec![Node::Offscreen(0)];
+        plan.offscreens = vec![group(vec![Node::Drawable(0)], 0.5)];
+        plan.offscreens[0].masks = vec![2];
+        let (pixels, stats) = render(
+            device,
+            queue,
+            &renderer,
+            &mut resources,
+            &masked_meshes,
+            &plan,
+            read,
+        );
+        let alpha = 0.5 * 96.0 / 255.0;
+        assert_pixel(
+            &pixels,
+            if inverted { 5 } else { 1 },
+            [alpha, 0.0, 0.0, alpha],
+        );
+        assert_pixel(&pixels, if inverted { 1 } else { 6 }, [0.0; 4]);
+        assert_eq!(stats.allocated_mask_layers, 1);
+    }
 }
 
 // Exercise padded GPU rows and the image decoder's color conversion path.
@@ -372,6 +438,8 @@ fn compare_png_uploads(device: &wgpu::Device, queue: &wgpu::Queue) {
     for color in [
         image::ColorType::Rgba8,
         image::ColorType::Rgb8,
+        image::ColorType::L8,
+        image::ColorType::La8,
         image::ColorType::L16,
     ] {
         let size = 5 * 7 * usize::from(color.bytes_per_pixel());
@@ -397,8 +465,15 @@ fn compare_png_uploads(device: &wgpu::Device, queue: &wgpu::Queue) {
                 .unwrap(),
         );
         assert!(expected.iter().any(|&v| v != 0));
-        let result = render_texture(renderer.load_png_texture(device, queue, &path).unwrap());
-        assert_eq!(result, expected, "{color:?}");
+        let mut rows = Vec::new();
+        let uploaded = renderer
+            .load_texture_with_rows(device, queue, &path, |width, height, row| {
+                assert_eq!((width, height, row.len()), (5, 7, 20));
+                rows.extend_from_slice(row);
+            })
+            .unwrap();
+        assert_eq!(&rows, reference.as_raw(), "{color:?} rows");
+        assert_eq!(render_texture(uploaded), expected, "{color:?}");
     }
     std::fs::remove_file(path).unwrap();
 }

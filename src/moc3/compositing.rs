@@ -119,7 +119,7 @@ pub enum Moc3RenderNode {
     Offscreen(usize),
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct Moc3OffscreenState {
     pub part_index: usize,
     pub enabled: bool,
@@ -132,7 +132,7 @@ pub struct Moc3OffscreenState {
     pub nodes: Vec<Moc3RenderNode>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct Moc3RenderPlan {
     pub nodes: Vec<Moc3RenderNode>,
     pub offscreens: Vec<Moc3OffscreenState>,
@@ -251,14 +251,15 @@ impl CompositionInfo {
         })
     }
 
-    pub fn state(
+    pub fn update_state(
         &self,
         index: usize,
         part_index: usize,
         enabled: bool,
         begin: usize,
         slots: &[Moc3KeyformSlot],
-    ) -> Option<Moc3OffscreenState> {
+        state: &mut Moc3OffscreenState,
+    ) -> Option<()> {
         let mut opacity = 0.0;
         let mut multiply = [0.0; 3];
         let mut screen = [0.0; 3];
@@ -271,16 +272,15 @@ impl CompositionInfo {
                 screen[c] += self.screen.get(keyform)?[c] * slot.weight;
             }
         }
-        Some(Moc3OffscreenState {
-            part_index,
-            enabled,
-            opacity: opacity.clamp(0.0, 1.0),
-            multiply_color: multiply.map(|v| v.clamp(0.0, 1.0)),
-            screen_color: screen.map(|v| v.clamp(0.0, 1.0)),
-            blend: *self.blends.get(index)?,
-            masks: self.masks.get(index)?.clone(),
-            inverted_mask: *self.inverted.get(index)?,
-            nodes: Vec::new(),
-        })
+        state.part_index = part_index;
+        state.enabled = enabled;
+        state.opacity = opacity.clamp(0.0, 1.0);
+        state.multiply_color = multiply.map(|v| v.clamp(0.0, 1.0));
+        state.screen_color = screen.map(|v| v.clamp(0.0, 1.0));
+        state.blend = *self.blends.get(index)?;
+        state.masks.clone_from(self.masks.get(index)?);
+        state.inverted_mask = *self.inverted.get(index)?;
+        state.nodes.clear();
+        Some(())
     }
 }

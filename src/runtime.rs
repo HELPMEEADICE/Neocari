@@ -134,6 +134,9 @@ pub struct ModelRuntime {
     pose_groups: Vec<PoseGroup>,
     pose_fade_time: f32,
     pose_opacities: Vec<f32>,
+    pose_selection_scratch: Vec<f32>,
+    pose_opacity_scratch: Vec<f32>,
+    pose_slot_scratch: Vec<crate::moc3::Moc3KeyformSlot>,
     meshes: Vec<Moc3DrawableMesh>,
     last_mesh_parameters: Option<Vec<u32>>,
     mesh_update_scratch: Moc3MeshUpdateScratch,
@@ -149,57 +152,69 @@ impl ModelRuntime {
     /// Builds the ordered render tree, including Cubism 5.3 offscreen layers.
     /// Offscreen nodes must be composited as groups rather than flattened.
     pub fn render_plan(&self) -> Option<crate::moc3::Moc3RenderPlan> {
-        use crate::moc3::{Moc3BlendConfig, Moc3RenderNode, Moc3RenderPlan};
-        let mut offscreens = Vec::with_capacity(self.offscreen.offscreen_count());
-        for index in 0..self.offscreen.offscreen_count() {
+        let mut plan = crate::moc3::Moc3RenderPlan::default();
+        self.update_render_plan(&mut plan)?;
+        Some(plan)
+    }
+
+    /// Refreshes an existing render plan and reuses its mesh and group storage.
+    ///
+    /// Returns `None` if the model cannot produce a valid render tree. In that
+    /// case the contents of `plan` may be partially updated.
+    pub fn update_render_plan(&self, plan: &mut crate::moc3::Moc3RenderPlan) -> Option<()> {
+        use crate::moc3::{Moc3BlendConfig, Moc3OffscreenState, Moc3RenderNode};
+
+        plan.offscreens.resize_with(
+            self.offscreen.offscreen_count(),
+            Moc3OffscreenState::default,
+        );
+        let mut slots = Vec::new();
+        for (index, state) in plan.offscreens.iter_mut().enumerate() {
             let part = usize::try_from(self.offscreen.offscreen_owner_part_index(index)?).ok()?;
-            let (begin, slots, enabled) =
+            let (begin, enabled) =
                 self.parts
-                    .slots(part, &self.bindings, &self.parameter_values)?;
-            offscreens.push(
-                self.offscreen
-                    .composition
-                    .state(index, part, enabled, begin, &slots)?,
-            );
+                    .slots_into(part, &self.bindings, &self.parameter_values, &mut slots)?;
+            self.offscreen
+                .composition
+                .update_state(index, part, enabled, begin, &slots, state)?;
         }
-        let nodes = if let Some(groups) = &self.draw_order_groups {
-            groups.render_nodes(
+
+        if let Some(groups) = &self.draw_order_groups {
+            groups.render_nodes_into(
                 &self.drawable_draw_orders,
                 &self.part_draw_orders,
                 &self.part_enable,
                 self.offscreen.part_offscreen_indices(),
-                &mut offscreens,
-            )?
+                &mut plan.offscreens,
+                &mut plan.nodes,
+            )?;
         } else {
-            let mut indices: Vec<_> = (0..self.meshes.len()).collect();
-            indices.sort_by_key(|&i| {
-                (
+            plan.nodes.clear();
+            plan.nodes
+                .extend((0..self.meshes.len()).map(Moc3RenderNode::Drawable));
+            plan.nodes.sort_unstable_by_key(|node| match *node {
+                Moc3RenderNode::Drawable(i) => (
                     draw_order_from_raw(self.meshes[i].draw_order()),
                     self.meshes[i].render_order(),
                     i,
-                )
+                ),
+                Moc3RenderNode::Offscreen(_) => unreachable!(),
             });
-            indices.into_iter().map(Moc3RenderNode::Drawable).collect()
-        };
-        let drawable_blends = self
-            .meshes
-            .iter()
-            .enumerate()
-            .map(|(i, mesh)| {
+        }
+
+        plan.drawable_blends.clear();
+        plan.drawable_blends
+            .extend(self.meshes.iter().enumerate().map(|(i, mesh)| {
                 self.offscreen
                     .composition
                     .drawable_blends
                     .get(i)
                     .copied()
                     .unwrap_or_else(|| Moc3BlendConfig::from_legacy(mesh.blend_mode()))
-            })
-            .collect();
-        Some(Moc3RenderPlan {
-            nodes,
-            offscreens,
-            drawable_blends,
-        })
+            }));
+        Some(())
     }
+
     /// Builds a runtime from already parsed model components.
     ///
     /// This constructor is intended for custom loaders and tests. It returns
@@ -252,7 +267,7 @@ impl ModelRuntime {
             binding.opacity = mesh.opacity();
             mesh_bindings.push(binding);
         }
-        glues.mark_mesh_bindings(&mut mesh_bindings);
+        mesh_update_scratch.glue = glues.update_state(&mut mesh_bindings);
         let last_mesh_parameters = Some(parameter_values.iter().map(|v| v.to_bits()).collect());
         let mut runtime = Self {
             model,
@@ -277,6 +292,9 @@ impl ModelRuntime {
             pose_groups,
             pose_fade_time,
             pose_opacities,
+            pose_selection_scratch: Vec::new(),
+            pose_opacity_scratch: Vec::new(),
+            pose_slot_scratch: Vec::new(),
             meshes,
             last_mesh_parameters,
             mesh_update_scratch,
@@ -288,7 +306,7 @@ impl ModelRuntime {
             render_order_scratch: Vec::new(),
         };
         runtime.update_part_opacities();
-        runtime.apply_mesh_post_processing()?;
+        runtime.apply_mesh_post_processing(None)?;
         Some(runtime)
     }
 
@@ -679,20 +697,26 @@ impl ModelRuntime {
     pub fn apply_pose(&mut self, delta_seconds: f32) {
         self.part_opacities_dirty |= !self.pose_groups.is_empty();
         for group in &self.pose_groups {
-            let selection: Vec<f32> = group
-                .members
-                .iter()
-                .map(|&part| self.part_selection_opacity(part))
-                .collect();
-            let mut faded: Vec<f32> = group
-                .members
-                .iter()
-                .map(|&part| self.pose_opacities[part])
-                .collect();
+            self.pose_selection_scratch.clear();
+            self.pose_opacity_scratch.clear();
+            for &part in &group.members {
+                let selection = self.part_opacity_overrides[part].unwrap_or_else(|| {
+                    self.parts
+                        .opacity_with_slots(
+                            part,
+                            &self.bindings,
+                            &self.parameter_values,
+                            &mut self.pose_slot_scratch,
+                        )
+                        .unwrap_or(1.0)
+                });
+                self.pose_selection_scratch.push(selection);
+                self.pose_opacity_scratch.push(self.pose_opacities[part]);
+            }
 
             if update_pose_group_opacities(
-                &selection,
-                &mut faded,
+                &self.pose_selection_scratch,
+                &mut self.pose_opacity_scratch,
                 delta_seconds,
                 self.pose_fade_time,
             )
@@ -701,7 +725,7 @@ impl ModelRuntime {
                 continue;
             }
 
-            for (opacity, &part) in faded.iter().zip(&group.members) {
+            for (opacity, &part) in self.pose_opacity_scratch.iter().zip(&group.members) {
                 self.pose_opacities[part] = *opacity;
             }
             for (member_position, &part) in group.members.iter().enumerate() {
@@ -712,14 +736,6 @@ impl ModelRuntime {
                 );
             }
         }
-    }
-
-    fn part_selection_opacity(&self, part_index: usize) -> f32 {
-        self.part_opacity_overrides[part_index].unwrap_or_else(|| {
-            self.parts
-                .interpolate_opacity(part_index, &self.bindings, &self.parameter_values)
-                .unwrap_or(1.0)
-        })
     }
 
     fn part_drawable_opacity(&self, part_index: usize) -> f32 {
@@ -790,13 +806,14 @@ impl ModelRuntime {
             &mut self.meshes,
             &mut self.mesh_update_scratch,
             &mut self.mesh_bindings,
+            &self.glues,
             &self.art_mesh_keyforms,
             &self.deformers,
             &self.bindings,
             &self.parameter_values,
             previous.as_deref(),
         )?;
-        self.apply_mesh_post_processing()?;
+        self.apply_mesh_post_processing(previous.as_deref())?;
         let mut previous = previous.unwrap_or_default();
         previous.clear();
         previous.extend(self.parameter_values.iter().map(|v| v.to_bits()));
@@ -804,44 +821,58 @@ impl ModelRuntime {
         Some(true)
     }
 
-    fn apply_mesh_post_processing(&mut self) -> Option<()> {
+    fn apply_mesh_post_processing(&mut self, previous: Option<&[u32]>) -> Option<()> {
         self.apply_drawable_part_opacities();
         self.glues.apply_with_slots(
             &mut self.meshes,
             &self.bindings,
             &self.parameter_values,
             &mut self.mesh_update_scratch.slots,
+            previous.map(|_| &self.mesh_update_scratch.glue),
         )?;
-        self.apply_group_render_orders();
+        self.apply_group_render_orders(previous);
         Some(())
     }
 
-    fn apply_group_render_orders(&mut self) {
+    fn apply_group_render_orders(&mut self, previous: Option<&[u32]>) {
         let Some(groups) = self.draw_order_groups.as_ref() else {
             return;
         };
-        self.drawable_draw_orders.clear();
-        self.drawable_draw_orders.extend(
-            self.meshes
-                .iter()
-                .map(|mesh| draw_order_from_raw(mesh.draw_order())),
-        );
+        let mut changed = previous.is_none();
+        self.drawable_draw_orders.resize(self.meshes.len(), 0);
+        for (order, mesh) in self.drawable_draw_orders.iter_mut().zip(&self.meshes) {
+            let next = draw_order_from_raw(mesh.draw_order());
+            changed |= *order != next;
+            *order = next;
+        }
 
         let part_count = self.parts.part_count();
-        self.part_draw_orders.clear();
         self.part_draw_orders.resize(part_count, 0);
-        self.part_enable.clear();
         self.part_enable.resize(part_count, false);
         for index in 0..part_count {
-            if let Some(raw) = self.parts.draw_order_with_slots(
+            if !self.parts.draw_order_changed(
+                index,
+                &self.bindings,
+                &self.parameter_values,
+                previous,
+            ) {
+                continue;
+            }
+            let raw = self.parts.draw_order_with_slots(
                 index,
                 &self.bindings,
                 &self.parameter_values,
                 &mut self.mesh_update_scratch.slots,
-            ) {
-                self.part_draw_orders[index] = draw_order_from_raw(raw);
-                self.part_enable[index] = true;
-            }
+            );
+            let order = raw.map(draw_order_from_raw).unwrap_or(0);
+            let enabled = raw.is_some();
+            changed |= self.part_draw_orders[index] != order || self.part_enable[index] != enabled;
+            self.part_draw_orders[index] = order;
+            self.part_enable[index] = enabled;
+        }
+
+        if !changed {
+            return;
         }
 
         if groups
@@ -856,6 +887,9 @@ impl ModelRuntime {
             )
             .is_none()
         {
+            for (mesh, binding) in self.meshes.iter_mut().zip(&self.mesh_bindings) {
+                mesh.set_render_order(binding.render_order);
+            }
             return;
         }
         for (mesh, render_order) in self.meshes.iter_mut().zip(&self.render_orders) {

@@ -117,8 +117,8 @@ and UI overlays.
 
 For GPU-only textures, load the runtime with `load_model_runtime_without_textures`
 or `load_moc2_runtime_without_textures`, then pass each atlas path to
-`WgpuLive2dRenderer::load_png_texture`. It streams noninterlaced RGBA8 PNG rows
-into the upload buffer and preserves the original pixels and dimensions.
+`WgpuLive2dRenderer::load_png_texture`. It streams noninterlaced 8-bit PNG rows
+into the upload buffer and preserves the decoded RGBA8 pixels and dimensions.
 
 After updating mesh buffers and clipping resources, build the current render
 plan and pass it in a `WgpuModelFrame` to `encode_model`, with a
@@ -131,7 +131,8 @@ target.
 After applying motion, physics, and pose, `ModelRuntime::update_meshes_if_needed()`
 returns `Some(false)` when the parameter values and effective part opacities
 match the previous evaluation. The viewer reuses its mesh buffers and render
-plan for these frames.
+plan for these frames. When the pose changes, `ModelRuntime::update_render_plan`
+refreshes the existing plan and reuses its storage, including offscreen groups.
 
 Packed mesh buffers keep 16 bytes of position/UV per vertex and one 28-byte
 opacity/multiply/screen record per drawable, fetched with GPU instance attributes.

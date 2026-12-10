@@ -314,6 +314,8 @@ struct LoadedModel {
     clipping_plan: WgpuClippingPlan,
     clipping_resources: WgpuClippingResources,
     mask_target: WgpuMaskRenderTarget,
+    mask_drawables: Vec<bool>,
+    mask_atlas_dirty: bool,
     composition: WgpuModelResources,
     transform: WgpuTransform,
     model_bounds: ModelBounds,
@@ -871,7 +873,13 @@ impl WindowState {
                 label: Some("show_model.encoder"),
             });
 
-        self.renderer.encode_model(
+        let encode_model = if self.model.mask_atlas_dirty {
+            WgpuLive2dRenderer::encode_model
+        } else {
+            WgpuLive2dRenderer::encode_model_with_prepared_masks
+        };
+        encode_model(
+            &self.renderer,
             &self.device,
             &mut encoder,
             &mut self.model.composition,
@@ -976,6 +984,7 @@ impl WindowState {
 
         self.window.pre_present_notify();
         self.queue.submit([encoder.finish()]);
+        self.model.mask_atlas_dirty = false;
         self.queue.present(frame);
         if let Some(label) = self.fps_meter.record_present(Instant::now()) {
             self.fps_label = create_fps_label_quad(
@@ -1110,6 +1119,12 @@ fn load_rendered_model(
     let mut clipping_plan = WgpuClippingPlan::from_mesh_buffers(&mesh_buffers);
     clipping_plan.prepare_single_texture_masks(&mesh_buffers)?;
     let clipping_resources = renderer.create_clipping_resources(device, &clipping_plan)?;
+    let mut mask_drawables = Vec::new();
+    collect_mask_drawables(
+        &mut mask_drawables,
+        mesh_buffers.drawables().len(),
+        &clipping_resources,
+    );
     let mask_size = if runtime.meshes().iter().any(|mesh| !mesh.masks().is_empty()) {
         MASK_TEXTURE_SIZE
     } else {
@@ -1133,6 +1148,8 @@ fn load_rendered_model(
         clipping_plan,
         clipping_resources,
         mask_target: renderer.create_mask_render_target(device, mask_size)?,
+        mask_drawables,
+        mask_atlas_dirty: true,
         composition: renderer.create_model_resources(device),
         transform: renderer.create_transform(
             device,
@@ -1143,17 +1160,42 @@ fn load_rendered_model(
     Ok(model)
 }
 
+fn collect_mask_drawables(
+    mask_drawables: &mut Vec<bool>,
+    drawable_count: usize,
+    clipping: &WgpuClippingResources,
+) {
+    mask_drawables.clear();
+    mask_drawables.resize(drawable_count, false);
+    for context in clipping.contexts() {
+        for &index in context.mask_drawable_indices() {
+            if let Some(is_mask) = mask_drawables.get_mut(index) {
+                *is_mask = true;
+            }
+        }
+    }
+}
+
 fn update_model_gpu(
     renderer: &WgpuLive2dRenderer,
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     model: &mut LoadedModel,
 ) -> Result<(), Box<dyn Error>> {
-    let regroup = match model
-        .mesh_buffers
-        .update_drawables(queue, model.runtime.meshes())
-    {
-        Ok(update) if !update.bounds_changed() && !update.visibility_changed() => return Ok(()),
+    let mut clipped_bounds_changed = false;
+    let update = model.mesh_buffers.update_drawables_with_changes(
+        queue,
+        model.runtime.meshes(),
+        |index, bounds_changed, mask_changed| {
+            clipped_bounds_changed |= bounds_changed
+                && model
+                    .clipping_resources
+                    .context_for_drawable(index)
+                    .is_some();
+            model.mask_atlas_dirty |= mask_changed && model.mask_drawables[index];
+        },
+    );
+    let regroup = match update {
         Ok(update) => update.visibility_changed(),
         Err(_) => {
             model.mesh_buffers = WgpuMeshBuffers::from_drawables(device, model.runtime.meshes())
@@ -1162,6 +1204,10 @@ fn update_model_gpu(
         }
     };
 
+    if !regroup && !clipped_bounds_changed {
+        return Ok(());
+    }
+    model.mask_atlas_dirty = true;
     if regroup {
         model.clipping_plan = WgpuClippingPlan::from_mesh_buffers(&model.mesh_buffers);
     }
@@ -1175,6 +1221,13 @@ fn update_model_gpu(
     )? {
         model.clipping_resources =
             renderer.create_clipping_resources(device, &model.clipping_plan)?;
+    }
+    if regroup {
+        collect_mask_drawables(
+            &mut model.mask_drawables,
+            model.mesh_buffers.drawables().len(),
+            &model.clipping_resources,
+        );
     }
     Ok(())
 }
@@ -1212,9 +1265,9 @@ fn advance_model_frame(
         .update_meshes_if_needed()
         .ok_or(ExampleError("failed to rebuild model meshes"))?
     {
-        model.plan = model
+        model
             .runtime
-            .render_plan()
+            .update_render_plan(&mut model.plan)
             .ok_or(ExampleError("invalid model render plan"))?;
         update_model_gpu(renderer, device, queue, model)?;
     }

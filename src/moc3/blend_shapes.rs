@@ -27,17 +27,32 @@ struct WeightLimit {
     points: Vec<(f32, f32)>,
 }
 
+#[derive(Debug, Default, Clone, PartialEq)]
+struct TargetForms {
+    offsets: Vec<usize>,
+    indices: Vec<usize>,
+}
+
+impl TargetForms {
+    fn for_target(&self, target: usize) -> &[usize] {
+        self.offsets
+            .get(target..)
+            .and_then(|offsets| offsets.first_chunk::<2>())
+            .map_or(&[], |&[start, end]| &self.indices[start..end])
+    }
+}
+
 /// Blend Shape forms contain additive deltas, in the same global keyform
 /// arrays as the ordinary forms. The neutral key contributes no delta.
 #[derive(Debug, Default, Clone, PartialEq)]
 pub(super) struct BlendShapes {
     parameters: Vec<ParameterMap>,
     forms: Vec<FormMap>,
-    warps: Vec<Vec<usize>>,
-    meshes: Vec<Vec<usize>>,
-    rotations: Vec<Vec<usize>>,
-    parts: Vec<Vec<usize>>,
-    glues: Vec<Vec<usize>>,
+    warps: TargetForms,
+    meshes: TargetForms,
+    rotations: TargetForms,
+    parts: TargetForms,
+    glues: TargetForms,
     limits: Vec<WeightLimit>,
 }
 
@@ -46,6 +61,8 @@ pub(super) enum BlendTarget {
     Mesh(usize),
     Warp(usize),
     Rotation(usize),
+    Part(usize),
+    Glue(usize),
 }
 
 impl BlendShapes {
@@ -189,7 +206,7 @@ impl BlendShapes {
             })
             .collect::<Result<Vec<_>>>()?;
 
-        let groups = |slot, group_count, owner_count| -> Result<Vec<Vec<usize>>> {
+        let groups = |slot, group_count, owner_count| -> Result<TargetForms> {
             let owners = ints(slot, group_count)?;
             let begins = ints(slot + 1, group_count)?;
             let counts = ints(slot + 2, group_count)?;
@@ -198,19 +215,36 @@ impl BlendShapes {
                     "Blend Shape target count exceeds the file size",
                 ));
             }
-            let mut groups = vec![Vec::new(); owner_count];
+            if group_count == 0 {
+                return Ok(TargetForms::default());
+            }
+
+            let mut ranges = Vec::with_capacity(group_count);
             for i in 0..group_count {
                 let owner = to_usize(owners[i], "Blend Shape target")?;
                 let indices = range(begins[i], counts[i])?;
                 if indices.end > form_count {
                     return Err(invalid_moc3("Blend Shape form map range is invalid"));
                 }
-                groups
-                    .get_mut(owner)
-                    .ok_or_else(|| invalid_moc3("invalid Blend Shape target"))?
-                    .extend(indices);
+                if owner >= owner_count {
+                    return Err(invalid_moc3("invalid Blend Shape target"));
+                }
+                ranges.push((owner, i, indices));
             }
-            Ok(groups)
+            // Records for the same target must keep file order, including when
+            // they reference overlapping form ranges.
+            ranges.sort_unstable_by_key(|&(owner, index, _)| (owner, index));
+            let mut offsets = Vec::with_capacity(owner_count + 1);
+            let mut indices = Vec::new();
+            let mut ranges = ranges.into_iter().peekable();
+            for owner in 0..owner_count {
+                offsets.push(indices.len());
+                while ranges.peek().is_some_and(|range| range.0 == owner) {
+                    indices.extend(ranges.next().unwrap().2);
+                }
+            }
+            offsets.push(indices.len());
+            Ok(TargetForms { offsets, indices })
         };
         let (parts, rotations, glues) =
             if matches!(header.version(), Moc3Version::V5_0_0 | Moc3Version::V5_3_0) {
@@ -220,7 +254,11 @@ impl BlendShapes {
                     groups(149, count(34), count(20))?,
                 )
             } else {
-                (Vec::new(), Vec::new(), Vec::new())
+                (
+                    TargetForms::default(),
+                    TargetForms::default(),
+                    TargetForms::default(),
+                )
             };
         Ok(Self {
             parameters,
@@ -240,19 +278,19 @@ impl BlendShapes {
         changed: impl Fn(usize) -> bool,
     ) -> bool {
         let forms = match target {
-            BlendTarget::Mesh(i) => self.meshes.get(i),
-            BlendTarget::Warp(i) => self.warps.get(i),
-            BlendTarget::Rotation(i) => self.rotations.get(i),
+            BlendTarget::Mesh(i) => self.meshes.for_target(i),
+            BlendTarget::Warp(i) => self.warps.for_target(i),
+            BlendTarget::Rotation(i) => self.rotations.for_target(i),
+            BlendTarget::Part(i) => self.parts.for_target(i),
+            BlendTarget::Glue(i) => self.glues.for_target(i),
         };
-        forms.is_some_and(|indices| {
-            indices.iter().any(|&i| {
-                let form = &self.forms[i];
-                changed(self.parameters[form.parameter_map].parameter)
-                    || form
-                        .limits
-                        .iter()
-                        .any(|&limit| changed(self.limits[limit].parameter))
-            })
+        forms.iter().any(|&i| {
+            let form = &self.forms[i];
+            changed(self.parameters[form.parameter_map].parameter)
+                || form
+                    .limits
+                    .iter()
+                    .any(|&limit| changed(self.limits[limit].parameter))
         })
     }
 
@@ -262,14 +300,7 @@ impl BlendShapes {
         values: &[f32],
         slots: &mut Vec<Moc3KeyformSlot>,
     ) -> Option<()> {
-        self.append_slots(
-            self.meshes
-                .get(index)
-                .map(Vec::as_slice)
-                .unwrap_or_default(),
-            values,
-            slots,
-        )
+        self.append_slots(self.meshes.for_target(index), values, slots)
     }
 
     pub(super) fn append_warp_slots(
@@ -278,11 +309,7 @@ impl BlendShapes {
         values: &[f32],
         slots: &mut Vec<Moc3KeyformSlot>,
     ) -> Option<()> {
-        self.append_slots(
-            self.warps.get(index).map(Vec::as_slice).unwrap_or_default(),
-            values,
-            slots,
-        )
+        self.append_slots(self.warps.for_target(index), values, slots)
     }
 
     pub(super) fn append_rotation_slots(
@@ -291,14 +318,7 @@ impl BlendShapes {
         values: &[f32],
         slots: &mut Vec<Moc3KeyformSlot>,
     ) -> Option<()> {
-        self.append_slots(
-            self.rotations
-                .get(index)
-                .map(Vec::as_slice)
-                .unwrap_or_default(),
-            values,
-            slots,
-        )
+        self.append_slots(self.rotations.for_target(index), values, slots)
     }
 
     pub(super) fn append_part_slots(
@@ -307,11 +327,7 @@ impl BlendShapes {
         values: &[f32],
         slots: &mut Vec<Moc3KeyformSlot>,
     ) -> Option<()> {
-        self.append_slots(
-            self.parts.get(index).map(Vec::as_slice).unwrap_or_default(),
-            values,
-            slots,
-        )
+        self.append_slots(self.parts.for_target(index), values, slots)
     }
 
     pub(super) fn append_glue_slots(
@@ -320,38 +336,19 @@ impl BlendShapes {
         values: &[f32],
         slots: &mut Vec<Moc3KeyformSlot>,
     ) -> Option<()> {
-        self.append_slots(
-            self.glues.get(index).map(Vec::as_slice).unwrap_or_default(),
-            values,
-            slots,
-        )
+        self.append_slots(self.glues.for_target(index), values, slots)
     }
 
     pub(super) fn mesh_is_in_range(&self, index: usize, values: &[f32]) -> Option<bool> {
-        self.in_range(
-            self.meshes
-                .get(index)
-                .map(Vec::as_slice)
-                .unwrap_or_default(),
-            values,
-        )
+        self.in_range(self.meshes.for_target(index), values)
     }
 
     pub(super) fn warp_is_in_range(&self, index: usize, values: &[f32]) -> Option<bool> {
-        self.in_range(
-            self.warps.get(index).map(Vec::as_slice).unwrap_or_default(),
-            values,
-        )
+        self.in_range(self.warps.for_target(index), values)
     }
 
     pub(super) fn rotation_is_in_range(&self, index: usize, values: &[f32]) -> Option<bool> {
-        self.in_range(
-            self.rotations
-                .get(index)
-                .map(Vec::as_slice)
-                .unwrap_or_default(),
-            values,
-        )
+        self.in_range(self.rotations.for_target(index), values)
     }
 
     fn in_range(&self, forms: &[usize], values: &[f32]) -> Option<bool> {
@@ -397,9 +394,9 @@ impl BlendShapes {
                         return None;
                     }
                     slots.push(Moc3KeyformSlot {
-                        local_index: 0,
-                        global_index: Some(form.begin.checked_add(key)?),
+                        keyform_index: form.begin.checked_add(key)?,
                         weight: weight * limit,
+                        is_blend_shape: true,
                     });
                 }
             }
@@ -534,7 +531,8 @@ mod tests {
             let mesh = shapes.mesh_slots(0, &[value, 0.5]).unwrap();
             let warp = shapes.warp_slots(0, &[value, 0.5]).unwrap();
             assert_eq!(mesh.len(), 1);
-            assert_eq!(mesh[0].global_index, Some(index));
+            assert!(mesh[0].is_blend_shape);
+            assert_eq!(mesh[0].keyform_index, index);
             assert_eq!(mesh[0].weight, 0.5);
             assert_eq!(warp[0].weight, 0.3125);
         }
@@ -542,11 +540,21 @@ mod tests {
 
     #[test]
     fn additive_forms_keep_their_weights_when_combined() {
-        let mut shapes = BlendShapes::parse(&fixture()).unwrap();
-        shapes.meshes[0] = vec![0, 1];
-        let slots = shapes.mesh_slots(0, &[1.0, 0.0]).unwrap();
-        assert_eq!(slots.len(), 2);
-        assert_eq!(slots.iter().map(|s| s.weight).sum::<f32>(), 2.0);
+        let mut bytes = fixture();
+        count(&mut bytes, 4, 3);
+        count(&mut bytes, 28, 3);
+        section(&mut bytes, 128, &[2, 0, 2]);
+        section(&mut bytes, 129, &[1, 0, 0]);
+        section(&mut bytes, 130, &[1, 1, 2]);
+        let shapes = BlendShapes::parse(&bytes).unwrap();
+        assert_eq!(shapes.meshes.for_target(0), &[0]);
+        assert!(shapes.meshes.for_target(1).is_empty());
+        assert_eq!(shapes.meshes.for_target(2), &[1, 0, 1]);
+        let slots = shapes.mesh_slots(2, &[1.0, 1.0]).unwrap();
+        assert_eq!(
+            slots.iter().map(|s| s.weight).collect::<Vec<_>>(),
+            [1.0, 0.25, 1.0]
+        );
     }
 
     #[test]

@@ -1,3 +1,5 @@
+use std::num::NonZeroUsize;
+
 use crate::{core::Matrix44, moc3::Moc3DrawableBlendMode};
 
 use crate::render::common::{
@@ -460,7 +462,7 @@ impl WgpuLive2dRenderer {
         plan: &WgpuClippingPlan,
     ) -> Result<WgpuClippingResources, WgpuClippingLayoutError> {
         let mut contexts = Vec::with_capacity(plan.contexts().len());
-        let mut drawable_context_indices = Vec::<Option<usize>>::new();
+        let mut drawable_context_indices = Vec::new();
 
         for (context_index, context) in plan.contexts().iter().enumerate() {
             let layout = context
@@ -503,7 +505,7 @@ impl WgpuLive2dRenderer {
                 if drawable_context_indices.len() <= drawable_index {
                     drawable_context_indices.resize(drawable_index + 1, None);
                 }
-                drawable_context_indices[drawable_index] = Some(context_index);
+                drawable_context_indices[drawable_index] = NonZeroUsize::new(context_index + 1);
             }
         }
 

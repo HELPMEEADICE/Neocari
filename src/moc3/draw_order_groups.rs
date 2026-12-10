@@ -41,15 +41,17 @@ pub struct Moc3DrawOrderGroups {
 }
 
 impl Moc3DrawOrderGroups {
-    pub(crate) fn render_nodes(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn render_nodes_into(
         &self,
         drawable_orders: &[i32],
         part_orders: &[i32],
         part_enable: &[bool],
         part_offscreens: &[i32],
         offscreens: &mut [super::Moc3OffscreenState],
-    ) -> Option<Vec<super::Moc3RenderNode>> {
-        let mut nodes = Vec::new();
+        nodes: &mut Vec<super::Moc3RenderNode>,
+    ) -> Option<()> {
+        nodes.clear();
         self.collect_nodes(
             0,
             0,
@@ -59,9 +61,8 @@ impl Moc3DrawOrderGroups {
             part_offscreens,
             offscreens,
             &mut Vec::new(),
-            &mut nodes,
-        )?;
-        Some(nodes)
+            nodes,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -94,7 +95,11 @@ impl Moc3DrawOrderGroups {
                 let offscreen = part_offscreens
                     .get(object.object_idx)
                     .and_then(|&v| usize::try_from(v).ok());
-                let mut child = Vec::new();
+                let mut child = match offscreen {
+                    Some(id) => std::mem::take(&mut offscreens.get_mut(id)?.nodes),
+                    None => Vec::new(),
+                };
+                child.clear();
                 self.collect_nodes(
                     object.self_group_idx,
                     depth + 1,
@@ -396,10 +401,12 @@ mod tests {
             groups.render_orders(&orders, &[], &[], &[], 0).unwrap(),
             [1, 3, 0, 2]
         );
+        let mut nodes = Vec::new();
+        groups
+            .render_nodes_into(&orders, &[], &[], &[], &mut [], &mut nodes)
+            .unwrap();
         assert_eq!(
-            groups
-                .render_nodes(&orders, &[], &[], &[], &mut [])
-                .unwrap(),
+            nodes,
             [2, 0, 3, 1].map(crate::moc3::Moc3RenderNode::Drawable)
         );
     }

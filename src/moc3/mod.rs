@@ -44,6 +44,7 @@ pub use glues::Moc3Glues;
 pub use header::{Endianness, Moc3Header, Moc3Version};
 pub use ids::Moc3Ids;
 pub use keyform_bindings::Moc3KeyformBindings;
+pub(crate) use keyform_bindings::Moc3KeyformSlot;
 pub use keyforms::{Moc3ArtMeshKeyformInfo, Moc3ArtMeshKeyforms};
 pub(crate) use mesh_build::{
     Moc3MeshUpdateScratch, build_moc3_drawable_poses, update_moc3_drawable_poses,

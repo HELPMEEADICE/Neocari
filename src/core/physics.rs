@@ -253,19 +253,34 @@ pub fn update_physics_particles(
     };
 
     first.position = total_translation;
+    let Some(next) = rest.first() else {
+        return;
+    };
     let current_gravity = normalize(radian_to_direction(degrees_to_radian(total_angle)));
+    let rotation = |last_gravity| {
+        let radian = direction_to_radian(last_gravity, current_gravity) / air_resistance;
+        (radian.sin(), radian.cos())
+    };
+    let gravity_bits = |gravity: Vector2| [gravity.x().to_bits(), gravity.y().to_bits()];
+    // Most of the strand shares the gravity from the previous step. Custom
+    // particle states may use different gravity vectors.
+    let mut last_gravity = gravity_bits(next.last_gravity);
+    let (mut sin, mut cos) = rotation(next.last_gravity);
     let mut previous_position = first.position;
 
     for particle in rest {
+        let gravity = gravity_bits(particle.last_gravity);
+        if gravity != last_gravity {
+            (sin, cos) = rotation(particle.last_gravity);
+            last_gravity = gravity;
+        }
         particle.force = add(mul(current_gravity, particle.acceleration), wind_direction);
         particle.last_position = particle.position;
 
         let delay = particle.delay * delta_time_seconds * 30.0;
         let mut direction = sub(particle.position, previous_position);
-        let radian = direction_to_radian(particle.last_gravity, current_gravity) / air_resistance;
-
-        let direction_x = radian.cos() * direction.x() - direction.y() * radian.sin();
-        let direction_y = radian.sin() * direction_x + direction.y() * radian.cos();
+        let direction_x = cos * direction.x() - direction.y() * sin;
+        let direction_y = sin * direction_x + direction.y() * cos;
         direction = Vector2::new(direction_x, direction_y);
 
         particle.position = add(previous_position, direction);
@@ -491,7 +506,7 @@ impl PhysicsRuntime {
         self.parameter_cache.clear();
         self.parameter_input_cache.clear();
         for setting in &mut self.settings {
-            setting.particles = reset_particles(&setting.particles);
+            reset_particles(&mut setting.particles);
             setting.current_outputs.fill(0.0);
             setting.previous_outputs.fill(0.0);
         }
@@ -873,28 +888,18 @@ fn particles_from_vertices(vertices: &[crate::json::PhysicsVertex]) -> Vec<Physi
         .collect()
 }
 
-fn reset_particles(particles: &[PhysicsParticle]) -> Vec<PhysicsParticle> {
+fn reset_particles(particles: &mut [PhysicsParticle]) {
     let mut position = Vector2::new(0.0, 0.0);
-    particles
-        .iter()
-        .enumerate()
-        .map(|(index, particle)| {
-            if index != 0 {
-                position = add(position, Vector2::new(0.0, particle.radius));
-            }
-            PhysicsParticle::new(
-                position,
-                position,
-                Vector2::new(0.0, 0.0),
-                Vector2::new(0.0, 0.0),
-                Vector2::new(0.0, 1.0),
-                particle.mobility,
-                particle.delay,
-                particle.acceleration,
-                particle.radius,
-            )
-        })
-        .collect()
+    for (index, particle) in particles.iter_mut().enumerate() {
+        if index != 0 {
+            position = add(position, Vector2::new(0.0, particle.radius));
+        }
+        particle.position = position;
+        particle.last_position = position;
+        particle.velocity = Vector2::new(0.0, 0.0);
+        particle.force = Vector2::new(0.0, 0.0);
+        particle.last_gravity = Vector2::new(0.0, 1.0);
+    }
 }
 
 fn parent_gravity_for_particles(

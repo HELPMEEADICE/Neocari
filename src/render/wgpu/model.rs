@@ -211,6 +211,35 @@ impl WgpuLive2dRenderer {
         frame: WgpuModelFrame<'_>,
         target: WgpuModelTarget<'_>,
     ) -> Result<WgpuModelRenderStats, WgpuModelRenderError> {
+        self.encode_model_inner(device, encoder, resources, frame, target, true)
+    }
+
+    /// Encodes a model using the clipping mask atlas already in `frame.mask_target`.
+    ///
+    /// First populate the atlas with `encode_model` or `draw_masks_with_textures`
+    /// and execute that pass before this draw. Redraw it when its clipping
+    /// layouts, mask transforms, source geometry, enabled flags, or texture
+    /// alpha change. Offscreen group masks are still rendered by this method.
+    pub fn encode_model_with_prepared_masks(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        resources: &mut WgpuModelResources,
+        frame: WgpuModelFrame<'_>,
+        target: WgpuModelTarget<'_>,
+    ) -> Result<WgpuModelRenderStats, WgpuModelRenderError> {
+        self.encode_model_inner(device, encoder, resources, frame, target, false)
+    }
+
+    fn encode_model_inner(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        resources: &mut WgpuModelResources,
+        frame: WgpuModelFrame<'_>,
+        target: WgpuModelTarget<'_>,
+        redraw_masks: bool,
+    ) -> Result<WgpuModelRenderStats, WgpuModelRenderError> {
         if self.color_format != resources.format {
             return Err(WgpuModelRenderError::FormatMismatch);
         }
@@ -229,7 +258,7 @@ impl WgpuLive2dRenderer {
             resources.width = target.width;
             resources.height = target.height;
         }
-        if !frame.clipping.contexts().is_empty() {
+        if redraw_masks && !frame.clipping.contexts().is_empty() {
             let mut pass = begin_pass(
                 encoder,
                 frame.mask_target.view(),

@@ -155,6 +155,30 @@ impl Moc3DrawableMesh {
         indices: Vec<u16>,
         masks: Vec<i32>,
     ) -> Self {
+        Self::from_parts_with_shared_indices(
+            texture_index,
+            drawable_flags,
+            opacity,
+            draw_order,
+            render_order,
+            vertices,
+            indices.into(),
+            renderable_masks(&masks, usize::MAX),
+        )
+    }
+
+    /// Creates a mesh from shared triangle indices and validated mask indices.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_parts_with_shared_indices(
+        texture_index: i32,
+        drawable_flags: u8,
+        opacity: f32,
+        draw_order: f32,
+        render_order: i32,
+        vertices: Vec<Moc3DrawableVertex>,
+        indices: Arc<[u16]>,
+        masks: Vec<i32>,
+    ) -> Self {
         Self {
             enabled: true,
             texture_index,
@@ -166,8 +190,8 @@ impl Moc3DrawableMesh {
             multiply_color: [1.0, 1.0, 1.0],
             screen_color: [0.0, 0.0, 0.0],
             vertices,
-            indices: indices.into(),
-            masks: renderable_masks(&masks, usize::MAX),
+            indices,
+            masks,
         }
     }
 
@@ -328,14 +352,14 @@ pub fn build_moc3_drawable_mesh(
         indices.push(position_index);
     }
 
-    let mut drawable = Moc3DrawableMesh::from_parts_with_render_order(
+    let mut drawable = Moc3DrawableMesh::from_parts_with_shared_indices(
         mesh.texture_index(),
         mesh.drawable_flags(),
         keyform.opacity(),
         keyform.draw_order(),
         art_meshes.art_mesh_render_order(art_mesh_index)?,
         vertices,
-        indices,
+        indices.into(),
         renderable_masks(
             art_meshes.art_mesh_masks(art_mesh_index)?,
             art_meshes.meshes().len(),

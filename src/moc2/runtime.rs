@@ -540,41 +540,45 @@ impl Moc2Runtime {
             let part_opacity =
                 |opacities: &[f32]| opacities.get(drawable.part_index).copied().unwrap_or(1.0);
             let current_opacity = part_opacity(&self.part_opacities);
-            if previous
-                .is_some_and(|previous| !drawable.pivots.inputs_changed(previous, parameters))
-                && parent.is_none_or(|parent| !parent.changed)
+            let pivots_changed = previous
+                .is_none_or(|previous| drawable.pivots.inputs_changed(previous, parameters));
+            let geometry_changed = pivots_changed || parent.is_some_and(|parent| parent.changed);
+            if !geometry_changed
                 && current_opacity.to_bits()
                     == part_opacity(&self.evaluated_part_opacities).to_bits()
             {
                 continue;
             }
             let sample = drawable.pivots.sample(parameters)?;
-            let draw_order = sample.interpolate_int(&drawable.draw_orders)?;
+            let draw_order = if pivots_changed {
+                sample.interpolate_int(&drawable.draw_orders)? as f32
+            } else {
+                mesh.draw_order()
+            };
             let mut opacity = sample.interpolate_float(&drawable.opacities)? * current_opacity;
-            let scratch = self.point_scratch.get_mut(..drawable.point_count * 2)?;
-            sample.interpolate_points(&drawable.positions, scratch)?;
+            let parent_available = parent.filter(|parent| parent.is_available());
+            let visible = !sample.is_outside() && (parent.is_none() || parent_available.is_some());
+            if let Some(parent) = parent_available {
+                opacity *= parent.total_opacity;
+            }
 
-            let mut visible = !sample.is_outside();
-            if let Some(parent) = parent {
-                if parent.is_available() {
-                    for point in scratch.as_chunks_mut::<2>().0 {
-                        *point = parent.map(*point)?;
-                    }
-                    opacity *= parent.total_opacity;
-                } else {
-                    visible = false;
+            if geometry_changed {
+                let scratch = self.point_scratch.get_mut(..drawable.point_count * 2)?;
+                sample.interpolate_points(&drawable.positions, scratch)?;
+                if let Some(parent) = parent_available {
+                    parent.map_points(scratch.as_chunks_mut::<2>().0)?;
+                }
+                for (vertex, point) in mesh
+                    .vertices_mut()
+                    .iter_mut()
+                    .zip(scratch.as_chunks::<2>().0)
+                {
+                    vertex.set_position(*point);
                 }
             }
-            for (vertex, point) in mesh
-                .vertices_mut()
-                .iter_mut()
-                .zip(scratch.as_chunks::<2>().0)
-            {
-                vertex.set_position(*point);
-            }
             mesh.set_opacity(if visible { opacity } else { 0.0 });
-            order_changed |= mesh.draw_order() != draw_order as f32;
-            mesh.set_draw_order(draw_order as f32);
+            order_changed |= mesh.draw_order() != draw_order;
+            mesh.set_draw_order(draw_order);
         }
 
         if order_changed {
@@ -753,13 +757,14 @@ fn blank_meshes(scene: &Moc2Scene) -> Option<Vec<Moc3DrawableMesh>> {
                 .iter()
                 .map(|index| i32::try_from(*index).ok())
                 .collect::<Option<Vec<i32>>>()?;
-            Some(Moc3DrawableMesh::from_parts(
+            Some(Moc3DrawableMesh::from_parts_with_shared_indices(
                 drawable.texture,
                 drawable.blend_flags,
                 0.0,
                 0.0,
+                0,
                 vertices,
-                drawable.indices.clone(),
+                Arc::clone(&drawable.indices),
                 masks,
             ))
         })
@@ -834,7 +839,7 @@ mod tests {
             blend_flags: 0,
             culling: true,
             point_count: 3,
-            indices: vec![0, 1, 2],
+            indices: [0, 1, 2].into(),
             uvs: vec![0.0, 0.0, 1.0, 0.0, 0.0, 1.0],
             pivots,
             positions: vec![
@@ -999,6 +1004,15 @@ mod tests {
                 reference.saved_parameter_values
             );
         }
+    }
+
+    #[test]
+    fn generated_mesh_shares_triangle_indices_with_scene() {
+        let runtime = runtime();
+        assert!(std::ptr::eq(
+            runtime.scene().drawables()[0].indices(),
+            runtime.meshes()[0].indices(),
+        ));
     }
 
     #[test]

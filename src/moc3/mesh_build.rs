@@ -1,15 +1,16 @@
 use crate::core::Vector2;
 
 use super::{
-    Moc3ArtMeshKeyforms, Moc3ArtMeshes, Moc3Deformers, Moc3DrawableMesh, Moc3Ids,
+    Moc3ArtMeshKeyforms, Moc3ArtMeshes, Moc3Deformers, Moc3DrawableMesh, Moc3Glues, Moc3Ids,
     Moc3KeyformBindings, Moc3MeshBinding, Moc3OffscreenInfo, build_moc3_drawable_mesh,
-    compose::ComposedDeformers, keyform_bindings::Moc3KeyformSlot,
+    compose::ComposedDeformers, glues::Moc3GlueUpdate, keyform_bindings::Moc3KeyformSlot,
 };
 
 #[derive(Debug, Default, Clone)]
 pub(crate) struct Moc3MeshUpdateScratch {
     positions: Vec<Vector2>,
     pub(crate) slots: Vec<Moc3KeyformSlot>,
+    pub(crate) glue: Moc3GlueUpdate,
     composed: ComposedDeformers,
 }
 
@@ -69,7 +70,7 @@ pub(crate) fn build_moc3_drawable_poses(
             art_meshes,
             art_mesh_keyforms,
             index,
-            scratch.slots.first()?.local_index,
+            scratch.slots.first()?.keyform_index,
         )?;
         apply_drawable_pose(
             &mut mesh,
@@ -158,6 +159,7 @@ pub(crate) fn update_moc3_drawable_poses(
     meshes: &mut [Moc3DrawableMesh],
     scratch: &mut Moc3MeshUpdateScratch,
     mesh_bindings: &mut [Moc3MeshBinding],
+    glues: &Moc3Glues,
     keyforms: &Moc3ArtMeshKeyforms,
     deformers: &Moc3Deformers,
     bindings: &Moc3KeyformBindings,
@@ -174,17 +176,32 @@ pub(crate) fn update_moc3_drawable_poses(
         &mut scratch.composed,
         &mut scratch.slots,
     )?;
-    for (index, (mesh, binding)) in meshes.iter_mut().zip(mesh_bindings).enumerate() {
-        if !binding.glued
-            && !scratch.composed.parent_changed(binding.parent)
-            && !bindings.pose_changed(
+    let pose_changed = |index, binding: &Moc3MeshBinding, composed: &ComposedDeformers| {
+        composed.parent_changed(binding.parent)
+            || bindings.pose_changed(
                 binding.band,
                 super::blend_shapes::BlendTarget::Mesh(index),
                 parameter_values,
                 previous,
             )
-        {
-            mesh.set_render_order(binding.render_order);
+    };
+    let update_glue = scratch.glue.has_components();
+    if update_glue {
+        glues.mark_dirty_components(&mut scratch.glue, bindings, parameter_values, previous);
+        for (index, binding) in mesh_bindings.iter_mut().enumerate() {
+            binding.pose_dirty = pose_changed(index, binding, &scratch.composed);
+            if binding.pose_dirty {
+                scratch.glue.mark_mesh_dirty(binding);
+            }
+        }
+    }
+    for (index, (mesh, binding)) in meshes.iter_mut().zip(mesh_bindings).enumerate() {
+        let dirty = if update_glue {
+            binding.pose_dirty || scratch.glue.mesh_is_dirty(binding)
+        } else {
+            pose_changed(index, binding, &scratch.composed)
+        };
+        if !dirty {
             continue;
         }
         let count = keyforms.art_mesh_keyforms(index)?.len();
@@ -216,6 +233,7 @@ fn apply_drawable_pose(
         positions,
         slots,
         composed,
+        ..
     } = scratch;
     bindings
         .blend_shapes
@@ -224,14 +242,13 @@ fn apply_drawable_pose(
     let mut draw_order = 0.0f32;
     let mut multiply = [0.0f32; 3];
     let mut screen = [0.0f32; 3];
-    positions.clear();
     positions.resize(mesh.vertices().len(), Vector2::default());
-    for &slot in slots.iter() {
+    for (slot_index, &slot) in slots.iter().enumerate() {
         let key = keyforms.slot_keyform(index, slot)?;
         opacity += key.opacity() * slot.weight;
         draw_order += key.draw_order() * slot.weight;
         // Cubism 4.2 has no blend shape color deltas.
-        if slot.global_index.is_none() || keyforms.has_blend_shape_colors() {
+        if !slot.is_blend_shape || keyforms.has_blend_shape_colors() {
             for channel in 0..3 {
                 multiply[channel] += key.multiply_color()[channel] * slot.weight;
                 screen[channel] += key.screen_color()[channel] * slot.weight;
@@ -239,15 +256,10 @@ fn apply_drawable_pose(
         }
         let source = keyforms.positions_for_keyform(index, key)?;
         let (pairs, remainder) = source.as_chunks::<2>();
-        if !remainder.is_empty() || pairs.len() != positions.len() {
+        if !remainder.is_empty() {
             return None;
         }
-        for (target, xy) in positions.iter_mut().zip(pairs) {
-            *target = Vector2::new(
-                target.x() + xy[0] * slot.weight,
-                target.y() + xy[1] * slot.weight,
-            );
-        }
+        slot.accumulate_positions(positions, pairs, slot_index == 0)?;
     }
     composed.transform_vertices(binding.parent, positions)?;
     for (vertex, position) in mesh.vertices_mut().iter_mut().zip(positions) {
@@ -269,7 +281,6 @@ fn apply_drawable_pose(
     );
     mesh.set_opacity(opacity.clamp(0.0, 1.0) * composed.deformer_opacity(binding.parent));
     mesh.set_draw_order(draw_order);
-    mesh.set_render_order(binding.render_order);
     mesh.set_multiply_color(multiply);
     mesh.set_screen_color(screen);
     Some(())

@@ -20,39 +20,41 @@ const TEXTURE_OPTION_VERSION: u8 = 8;
 const REFLECT_VERSION: u8 = 10;
 const BASE_TARGET: &str = "DST_BASE";
 
-type Ref = Rc<Object>;
+type Ref<'a> = Rc<Object<'a>>;
+// Borrow source bytes until the scene decodes each retained array.
+type NumericArray<'a> = &'a [[u8; 4]];
 
 #[derive(Debug)]
 #[allow(dead_code)]
-enum Object {
-    Text(String),
-    Array(Vec<Ref>),
-    Integers(Vec<i32>),
-    Floats(Vec<f32>),
+enum Object<'a> {
+    Text(&'a str),
+    Array(Vec<Ref<'a>>),
+    Integers(NumericArray<'a>),
+    Floats(NumericArray<'a>),
     Doubles,
     Avatar {
-        drawables: Ref,
-        deformers: Ref,
+        drawables: Ref<'a>,
+        deformers: Ref<'a>,
     },
     Model {
-        parameters: Option<Ref>,
-        parts: Ref,
+        parameters: Option<Ref<'a>>,
+        parts: Ref<'a>,
         width: i32,
         height: i32,
     },
     Part {
-        id: Option<String>,
+        id: Option<&'a str>,
         visible: bool,
-        deformers: Ref,
-        drawables: Ref,
+        deformers: Ref<'a>,
+        drawables: Ref<'a>,
     },
-    Mesh(Box<RawMesh>),
-    Warp(Box<RawWarp>),
-    Rotation(Box<RawRotation>),
-    PivotManager(Ref),
+    Mesh(Box<RawMesh<'a>>),
+    Warp(Box<RawWarp<'a>>),
+    Rotation(Box<RawRotation<'a>>),
+    PivotManager(Ref<'a>),
     ParameterPivots {
-        id: Option<String>,
-        values: Ref,
+        id: Option<&'a str>,
+        values: NumericArray<'a>,
     },
     Affine {
         x: f32,
@@ -64,51 +66,51 @@ enum Object {
         ry: bool,
     },
     Parameter {
-        id: Option<String>,
+        id: Option<&'a str>,
         minimum: f32,
         maximum: f32,
         default: f32,
     },
-    ParameterSet(Ref),
+    ParameterSet(Ref<'a>),
 }
 
 // Meshes and deformers are much larger than individual keyforms and arrays.
 // Store their payloads separately to keep every other object table entry small.
 #[derive(Debug)]
-struct RawMesh {
-    id: Option<String>,
-    target: Option<String>,
-    pivots: Ref,
-    draw_orders: Ref,
-    opacities: Ref,
+struct RawMesh<'a> {
+    id: Option<&'a str>,
+    target: Option<&'a str>,
+    pivots: Ref<'a>,
+    draw_orders: NumericArray<'a>,
+    opacities: NumericArray<'a>,
     texture: i32,
     point_count: usize,
     polygon_count: usize,
-    indices: Ref,
-    positions: Ref,
-    uvs: Ref,
+    indices: Ref<'a>,
+    positions: Ref<'a>,
+    uvs: Ref<'a>,
     flags: i32,
-    clips: Option<String>,
+    clips: Option<&'a str>,
 }
 
 #[derive(Debug)]
-struct RawWarp {
-    id: Option<String>,
-    target: Option<String>,
+struct RawWarp<'a> {
+    id: Option<&'a str>,
+    target: Option<&'a str>,
     columns: usize,
     rows: usize,
-    pivots: Ref,
-    positions: Ref,
-    opacities: Option<Ref>,
+    pivots: Ref<'a>,
+    positions: Ref<'a>,
+    opacities: Option<NumericArray<'a>>,
 }
 
 #[derive(Debug)]
-struct RawRotation {
-    id: Option<String>,
-    target: Option<String>,
-    pivots: Ref,
-    affines: Ref,
-    opacities: Option<Ref>,
+struct RawRotation<'a> {
+    id: Option<&'a str>,
+    target: Option<&'a str>,
+    pivots: Ref<'a>,
+    affines: Ref<'a>,
+    opacities: Option<NumericArray<'a>>,
 }
 
 /// Parses a `.moc` file into a typed, animatable scene.
@@ -181,7 +183,7 @@ pub(crate) fn parse_scene(bytes: &[u8]) -> Result<Moc2Scene, Moc2Error> {
                 .map(|drawable| (drawable, part_index)),
         );
         parts_data.push(Moc2Part {
-            id: id.clone().unwrap_or_default(),
+            id: id.unwrap_or_default().to_owned(),
             visible: *visible,
             drawables: Vec::new(),
         });
@@ -205,27 +207,25 @@ pub(crate) fn parse_scene(bytes: &[u8]) -> Result<Moc2Scene, Moc2Error> {
         clip_ids.push(clips);
     }
 
-    let drawable_index: HashMap<String, usize> = drawables
-        .iter()
-        .enumerate()
-        .filter(|(_, drawable)| !drawable.id.is_empty())
-        .map(|(index, drawable)| (drawable.id.clone(), index))
-        .collect();
-    for (drawable, clips) in drawables.iter_mut().zip(&clip_ids) {
-        drawable.clips = resolve_clips(clips, &drawable_index);
-    }
-
-    Ok(Moc2Scene::from_parts(
+    let mut scene = Moc2Scene::from_parts(
         version,
         canvas,
         registry.into_parameters(),
         parts_data,
         drawables,
         deformers,
-    ))
+    );
+    for (drawable, clips) in scene.drawables.iter_mut().zip(clip_ids) {
+        if let Some(clips) = clips {
+            drawable.clips = resolve_clips(clips, &scene.drawable_index);
+        }
+    }
+    Ok(scene)
 }
 
-fn read_parameter_definitions(parameters: Option<&Ref>) -> Result<Vec<Moc2Parameter>, Moc2Error> {
+fn read_parameter_definitions(
+    parameters: Option<&Ref<'_>>,
+) -> Result<Vec<Moc2Parameter>, Moc2Error> {
     let Some(parameters) = parameters else {
         return Ok(Vec::new());
     };
@@ -242,7 +242,7 @@ fn read_parameter_definitions(parameters: Option<&Ref>) -> Result<Vec<Moc2Parame
                 minimum,
                 maximum,
                 default,
-            } => Ok(Moc2Parameter::new(id.clone(), *minimum, *maximum, *default)),
+            } => Ok(Moc2Parameter::new(*id, *minimum, *maximum, *default)),
             Object::Parameter { id: None, .. } => {
                 Err(Moc2Error::InvalidData("parameter definition has no id"))
             }
@@ -295,7 +295,7 @@ impl ParameterRegistry {
 }
 
 fn pivot_table(
-    pivots: &Ref,
+    pivots: &Ref<'_>,
     registry: &mut ParameterRegistry,
 ) -> Result<Moc2PivotTable, Moc2Error> {
     let Object::PivotManager(list) = pivots.as_ref() else {
@@ -312,10 +312,10 @@ fn pivot_table(
         let Object::ParameterPivots { id, values } = item.as_ref() else {
             return Err(Moc2Error::InvalidData("invalid pivot table entry"));
         };
-        let id = id.as_deref().ok_or(Moc2Error::InvalidData(
+        let id = id.ok_or(Moc2Error::InvalidData(
             "pivot dimension has no parameter id",
         ))?;
-        let values = float_array(values)?;
+        let values = decode_floats(values)?;
         if values.is_empty() {
             return Err(Moc2Error::InvalidData("empty parameter pivot list"));
         }
@@ -326,7 +326,7 @@ fn pivot_table(
         }
         dimensions.push(Moc2PivotDimension {
             parameter_index: registry.resolve(id),
-            values: values.to_vec(),
+            values,
         });
     }
     Moc2PivotTable::new(dimensions).ok_or(Moc2Error::InvalidData(
@@ -336,7 +336,11 @@ fn pivot_table(
 
 /// Reads keyform-major data that is stored either as one flat array or as one
 /// array per keyform.
-fn pivot_values(values: &Ref, pivot_count: usize, stride: usize) -> Result<Vec<f32>, Moc2Error> {
+fn pivot_values(
+    values: &Ref<'_>,
+    pivot_count: usize,
+    stride: usize,
+) -> Result<Vec<f32>, Moc2Error> {
     let expected = pivot_count
         .checked_mul(stride)
         .ok_or(Moc2Error::InvalidData("pivot data is too large"))?;
@@ -345,7 +349,7 @@ fn pivot_values(values: &Ref, pivot_count: usize, stride: usize) -> Result<Vec<f
             if values.len() != expected {
                 return Err(Moc2Error::InvalidData("pivot vector length is invalid"));
             }
-            Ok(values.to_vec())
+            decode_floats(values)
         }
         Object::Array(keyforms) => {
             if keyforms.len() != pivot_count {
@@ -361,7 +365,12 @@ fn pivot_values(values: &Ref, pivot_count: usize, stride: usize) -> Result<Vec<f
                 .try_reserve_exact(expected)
                 .map_err(|_| Moc2Error::InvalidData("pivot data is too large"))?;
             for keyform in keyforms {
-                output.extend_from_slice(float_array(keyform)?);
+                output.extend(
+                    float_array(keyform)?
+                        .iter()
+                        .copied()
+                        .map(f32::from_be_bytes),
+                );
             }
             Ok(output)
         }
@@ -370,7 +379,7 @@ fn pivot_values(values: &Ref, pivot_count: usize, stride: usize) -> Result<Vec<f
 }
 
 fn convert_deformers(
-    objects: Vec<Ref>,
+    objects: Vec<Ref<'_>>,
     registry: &mut ParameterRegistry,
 ) -> Result<Vec<Moc2Deformer>, Moc2Error> {
     let mut parsed = Vec::with_capacity(objects.len());
@@ -395,17 +404,16 @@ fn convert_deformers(
                 let points = pivot_values(positions, pivots.pivot_count(), grid_points * 2)?;
                 let opacities = match opacities {
                     Some(values) => {
-                        let values = float_array(values)?;
                         if values.len() != pivots.pivot_count() {
                             return Err(Moc2Error::InvalidData("warp opacity count mismatch"));
                         }
-                        values.to_vec()
+                        decode_floats(values)?
                     }
                     None => Vec::new(),
                 };
                 ParsedDeformer {
-                    id: id.clone().unwrap_or_default(),
-                    target: target.clone(),
+                    id: id.unwrap_or_default().to_owned(),
+                    target: target.map(str::to_owned),
                     pivots,
                     kind: Moc2DeformerKind::Warp {
                         x_cells,
@@ -452,17 +460,16 @@ fn convert_deformers(
                 }
                 let opacities = match opacities {
                     Some(values) => {
-                        let values = float_array(values)?;
                         if values.len() != pivots.pivot_count() {
                             return Err(Moc2Error::InvalidData("rotation opacity count mismatch"));
                         }
-                        values.to_vec()
+                        decode_floats(values)?
                     }
                     None => Vec::new(),
                 };
                 ParsedDeformer {
-                    id: id.clone().unwrap_or_default(),
-                    target: target.clone(),
+                    id: id.unwrap_or_default().to_owned(),
+                    target: target.map(str::to_owned),
                     pivots,
                     kind: Moc2DeformerKind::Rotation { affines },
                     opacities,
@@ -537,12 +544,12 @@ struct ParsedDeformer {
     opacities: Vec<f32>,
 }
 
-fn convert_drawable(
-    object: &Ref,
+fn convert_drawable<'a>(
+    object: &Ref<'a>,
     part_index: usize,
     deformer_index: &HashMap<&str, usize>,
     registry: &mut ParameterRegistry,
-) -> Result<(Moc2Drawable, Vec<String>), Moc2Error> {
+) -> Result<(Moc2Drawable, Option<&'a str>), Moc2Error> {
     let Object::Mesh(raw) = object.as_ref() else {
         return Err(Moc2Error::InvalidData("drawable list contains a non-mesh"));
     };
@@ -571,7 +578,7 @@ fn convert_drawable(
     let pivots = pivot_table(pivots, registry)?;
     let pivot_count = pivots.pivot_count();
     let positions = pivot_values(positions, pivot_count, point_count * 2)?;
-    let uvs = float_array(uvs)?.to_vec();
+    let uvs = float_array(uvs)?;
     let raw_indices = integer_array(indices)?;
     if uvs.len() != point_count * 2 || raw_indices.len() != polygon_count * 3 {
         return Err(Moc2Error::InvalidData(
@@ -580,23 +587,23 @@ fn convert_drawable(
     }
     let indices = raw_indices
         .iter()
+        .copied()
+        .map(i32::from_be_bytes)
         .map(|index| {
-            u16::try_from(*index)
+            u16::try_from(index)
                 .ok()
                 .filter(|index| usize::from(*index) < *point_count)
                 .ok_or(Moc2Error::InvalidData("mesh index is out of bounds"))
         })
         .collect::<Result<Vec<_>, _>>()?;
 
-    let draw_orders = integer_array(draw_orders)?.to_vec();
-    let opacities = float_array(opacities)?.to_vec();
     if draw_orders.len() != pivot_count || opacities.len() != pivot_count {
         return Err(Moc2Error::InvalidData(
             "drawable keyform counts do not match the pivot table",
         ));
     }
 
-    let target = match target.as_deref() {
+    let target = match *target {
         None | Some(BASE_TARGET) => None,
         Some(target) => Some(
             *deformer_index
@@ -613,35 +620,28 @@ fn convert_drawable(
     }
     let culling = flags & 32 == 0;
 
-    let clips = clips
-        .as_deref()
-        .map(|ids| {
-            ids.split(',')
-                .map(str::trim)
-                .filter(|id| !id.is_empty())
-                .map(str::to_owned)
-                .collect()
-        })
-        .unwrap_or_default();
-
     Ok((
         Moc2Drawable {
-            id: id.clone().unwrap_or_default(),
+            id: id.unwrap_or_default().to_owned(),
             target,
             texture: (*texture).max(0),
             blend_flags,
             culling,
             point_count: *point_count,
-            indices,
-            uvs,
+            indices: indices.into(),
+            uvs: decode_floats(uvs)?,
             pivots,
             positions,
-            draw_orders,
-            opacities,
+            draw_orders: decode_array(
+                draw_orders,
+                i32::from_be_bytes,
+                "integer array allocation failed",
+            )?,
+            opacities: decode_floats(opacities)?,
             clips: Vec::new(),
             part_index,
         },
-        clips,
+        *clips,
     ))
 }
 
@@ -649,39 +649,54 @@ fn convert_drawable(
 ///
 /// Cubism 2 drops the whole clip context when any referenced drawable is
 /// missing, so the drawable is rendered without a mask.
-fn resolve_clips(clips: &[String], drawable_index: &HashMap<String, usize>) -> Vec<usize> {
-    if clips.is_empty() {
-        return Vec::new();
-    }
-    let mut resolved = Vec::with_capacity(clips.len());
-    for id in clips {
-        match drawable_index.get(id) {
-            Some(index) => resolved.push(*index),
-            None => return Vec::new(),
-        }
+fn resolve_clips(clips: &str, drawable_index: &HashMap<String, usize>) -> Vec<usize> {
+    let ids = clips.split(',').map(str::trim).filter(|id| !id.is_empty());
+    let mut resolved = Vec::with_capacity(ids.clone().count());
+    for id in ids {
+        let Some(&index) = drawable_index.get(id) else {
+            return Vec::new();
+        };
+        resolved.push(index);
     }
     resolved
 }
 
-fn object_array(value: &Ref) -> Result<&[Ref], Moc2Error> {
+fn object_array<'a, 'b>(value: &'b Ref<'a>) -> Result<&'b [Ref<'a>], Moc2Error> {
     match value.as_ref() {
         Object::Array(values) => Ok(values),
         _ => Err(Moc2Error::InvalidData("expected an object array")),
     }
 }
 
-fn integer_array(value: &Ref) -> Result<&[i32], Moc2Error> {
+fn integer_array<'a>(value: &Ref<'a>) -> Result<NumericArray<'a>, Moc2Error> {
     match value.as_ref() {
         Object::Integers(values) => Ok(values),
         _ => Err(Moc2Error::InvalidData("expected an integer array")),
     }
 }
 
-fn float_array(value: &Ref) -> Result<&[f32], Moc2Error> {
+fn float_array<'a>(value: &Ref<'a>) -> Result<NumericArray<'a>, Moc2Error> {
     match value.as_ref() {
         Object::Floats(values) => Ok(values),
         _ => Err(Moc2Error::InvalidData("expected a float array")),
     }
+}
+
+fn decode_floats(data: NumericArray<'_>) -> Result<Vec<f32>, Moc2Error> {
+    decode_array(data, f32::from_be_bytes, "float array allocation failed")
+}
+
+fn decode_array<T>(
+    data: NumericArray<'_>,
+    decode: impl Fn([u8; 4]) -> T,
+    allocation_error: &'static str,
+) -> Result<Vec<T>, Moc2Error> {
+    let mut values = Vec::new();
+    values
+        .try_reserve_exact(data.len())
+        .map_err(|_| Moc2Error::InvalidData(allocation_error))?;
+    values.extend(data.iter().copied().map(decode));
+    Ok(values)
 }
 
 struct Reader<'a> {
@@ -690,7 +705,7 @@ struct Reader<'a> {
     bit_offset: u8,
     current_byte: u8,
     version: u8,
-    objects: Vec<Option<Ref>>,
+    objects: Vec<Option<Ref<'a>>>,
 }
 
 impl<'a> Reader<'a> {
@@ -766,7 +781,7 @@ impl<'a> Reader<'a> {
     fn read_bool(&mut self) -> Result<bool, Moc2Error> {
         Ok(self.read_byte()? != 0)
     }
-    fn read_string(&mut self) -> Result<String, Moc2Error> {
+    fn read_string(&mut self) -> Result<&'a str, Moc2Error> {
         self.align();
         let len = self.read_number()? as usize;
         let start = self.offset;
@@ -778,8 +793,7 @@ impl<'a> Reader<'a> {
             .get(start..end)
             .ok_or(Moc2Error::UnexpectedEof(start))?;
         self.offset = end;
-        String::from_utf8(bytes.to_vec())
-            .map_err(|_| Moc2Error::InvalidData("invalid UTF-8 string"))
+        str::from_utf8(bytes).map_err(|_| Moc2Error::InvalidData("invalid UTF-8 string"))
     }
     fn array_length(&mut self) -> Result<usize, Moc2Error> {
         let len = self.read_number()? as usize;
@@ -798,42 +812,24 @@ impl<'a> Reader<'a> {
         self.offset += data.len() * N;
         Ok(data)
     }
-    fn read_ints(&mut self) -> Result<Object, Moc2Error> {
-        let data = self.array_bytes::<4>()?;
-        let mut values = Vec::new();
-        values
-            .try_reserve_exact(data.len())
-            .map_err(|_| Moc2Error::InvalidData("integer array allocation failed"))?;
-        values.extend(data.iter().copied().map(i32::from_be_bytes));
-        Ok(Object::Integers(values))
-    }
-    fn read_doubles(&mut self) -> Result<Object, Moc2Error> {
+    fn read_doubles(&mut self) -> Result<Object<'a>, Moc2Error> {
         // No scene field consumes doubles. Keep the object reference slot and
         // validate its entire payload without materializing unused numbers.
         self.array_bytes::<8>()?;
         Ok(Object::Doubles)
     }
-    fn read_floats(&mut self) -> Result<Object, Moc2Error> {
-        let data = self.array_bytes::<4>()?;
-        let mut values = Vec::new();
-        values
-            .try_reserve_exact(data.len())
-            .map_err(|_| Moc2Error::InvalidData("float array allocation failed"))?;
-        values.extend(data.iter().copied().map(f32::from_be_bytes));
-        Ok(Object::Floats(values))
-    }
-    fn read_optional_text(&mut self) -> Result<Option<String>, Moc2Error> {
+    fn read_optional_text(&mut self) -> Result<Option<&'a str>, Moc2Error> {
         self.read_object()?
             .map(|item| match item.as_ref() {
-                Object::Text(text) => Ok(text.clone()),
+                Object::Text(text) => Ok(*text),
                 _ => Err(Moc2Error::InvalidData("expected an id string")),
             })
             .transpose()
     }
-    fn read_optional_clip(&mut self) -> Result<Option<String>, Moc2Error> {
+    fn read_optional_clip(&mut self) -> Result<Option<&'a str>, Moc2Error> {
         Ok(match self.read_object()? {
             Some(item) => match item.as_ref() {
-                Object::Text(text) => Some(text.clone()),
+                Object::Text(text) => Some(*text),
                 // Some older v2 exporters serialize opaque clipping metadata here.
                 // It is not an ID list the renderer can resolve, so leave it unmasked.
                 _ => None,
@@ -841,7 +837,7 @@ impl<'a> Reader<'a> {
             None => None,
         })
     }
-    fn read_object(&mut self) -> Result<Option<Ref>, Moc2Error> {
+    fn read_object(&mut self) -> Result<Option<Ref<'a>>, Moc2Error> {
         self.align();
         let kind = self.read_number()?;
         if kind == 33 {
@@ -877,9 +873,9 @@ impl<'a> Reader<'a> {
                 }
                 Object::Array(values)
             }
-            16 | 25 => self.read_ints()?,
+            16 | 25 => Object::Integers(self.array_bytes()?),
             26 => self.read_doubles()?,
-            27 => self.read_floats()?,
+            27 => Object::Floats(self.array_bytes()?),
             65 => self.read_warp()?,
             66 => Object::PivotManager(
                 self.read_object()?
@@ -903,7 +899,7 @@ impl<'a> Reader<'a> {
         self.objects.push(Some(Rc::clone(&object)));
         Ok(Some(object))
     }
-    fn read_model(&mut self) -> Result<Object, Moc2Error> {
+    fn read_model(&mut self) -> Result<Object<'a>, Moc2Error> {
         let parameters = self.read_object()?;
         let parts = self
             .read_object()?
@@ -915,7 +911,7 @@ impl<'a> Reader<'a> {
             height: self.read_i32()?,
         })
     }
-    fn read_part(&mut self) -> Result<Object, Moc2Error> {
+    fn read_part(&mut self) -> Result<Object<'a>, Moc2Error> {
         let _locked = self.read_bit()?;
         let visible = self.read_bit()?;
         let id = self.read_optional_text()?;
@@ -932,7 +928,7 @@ impl<'a> Reader<'a> {
             drawables,
         })
     }
-    fn read_avatar(&mut self) -> Result<Object, Moc2Error> {
+    fn read_avatar(&mut self) -> Result<Object<'a>, Moc2Error> {
         let _id = self.read_optional_text()?;
         let drawables = self
             .read_object()?
@@ -945,15 +941,15 @@ impl<'a> Reader<'a> {
             deformers,
         })
     }
-    fn read_mesh(&mut self) -> Result<Object, Moc2Error> {
+    fn read_mesh(&mut self) -> Result<Object<'a>, Moc2Error> {
         let id = self.read_optional_text()?;
         let target = self.read_optional_text()?;
         let pivots = self
             .read_object()?
             .ok_or(Moc2Error::InvalidData("null mesh pivot manager"))?;
         let _average_order = self.read_i32()?;
-        let draw_orders = Rc::new(self.read_ints()?);
-        let opacities = Rc::new(self.read_floats()?);
+        let draw_orders = self.array_bytes()?;
+        let opacities = self.array_bytes()?;
         let clips = if self.version >= CLIP_ID_VERSION {
             self.read_optional_clip()?
         } else {
@@ -998,7 +994,7 @@ impl<'a> Reader<'a> {
             clips,
         })))
     }
-    fn read_warp(&mut self) -> Result<Object, Moc2Error> {
+    fn read_warp(&mut self) -> Result<Object<'a>, Moc2Error> {
         let id = self.read_optional_text()?;
         let target = self.read_optional_text()?;
         let columns = usize::try_from(self.read_i32()?)
@@ -1016,7 +1012,7 @@ impl<'a> Reader<'a> {
             .read_object()?
             .ok_or(Moc2Error::InvalidData("null warp positions"))?;
         let opacities = if self.version >= OPACITY_VERSION {
-            Some(Rc::new(self.read_floats()?))
+            Some(self.array_bytes()?)
         } else {
             None
         };
@@ -1030,7 +1026,7 @@ impl<'a> Reader<'a> {
             opacities,
         })))
     }
-    fn read_rotation(&mut self) -> Result<Object, Moc2Error> {
+    fn read_rotation(&mut self) -> Result<Object<'a>, Moc2Error> {
         let id = self.read_optional_text()?;
         let target = self.read_optional_text()?;
         let pivots = self
@@ -1040,7 +1036,7 @@ impl<'a> Reader<'a> {
             .read_object()?
             .ok_or(Moc2Error::InvalidData("null affine array"))?;
         let opacities = if self.version >= OPACITY_VERSION {
-            Some(Rc::new(self.read_floats()?))
+            Some(self.array_bytes()?)
         } else {
             None
         };
@@ -1052,7 +1048,7 @@ impl<'a> Reader<'a> {
             opacities,
         })))
     }
-    fn read_param_pivots(&mut self) -> Result<Object, Moc2Error> {
+    fn read_param_pivots(&mut self) -> Result<Object<'a>, Moc2Error> {
         let id = self.read_optional_text()?;
         let count = self.read_i32()?;
         if count < 0 || count as usize > MAX_ARRAY_ITEMS {
@@ -1061,12 +1057,13 @@ impl<'a> Reader<'a> {
         let values = self
             .read_object()?
             .ok_or(Moc2Error::InvalidData("null pivot values"))?;
-        if float_array(&values)?.len() != count as usize {
+        let values = float_array(&values)?;
+        if values.len() != count as usize {
             return Err(Moc2Error::InvalidData("pivot count mismatch"));
         }
         Ok(Object::ParameterPivots { id, values })
     }
-    fn read_affine(&mut self) -> Result<Object, Moc2Error> {
+    fn read_affine(&mut self) -> Result<Object<'a>, Moc2Error> {
         let x = self.read_f32()?;
         let y = self.read_f32()?;
         let sx = self.read_f32()?;
@@ -1087,7 +1084,7 @@ impl<'a> Reader<'a> {
             ry,
         })
     }
-    fn read_parameter(&mut self) -> Result<Object, Moc2Error> {
+    fn read_parameter(&mut self) -> Result<Object<'a>, Moc2Error> {
         let minimum = self.read_f32()?;
         let maximum = self.read_f32()?;
         let default = self.read_f32()?;
@@ -1120,11 +1117,40 @@ mod tests {
 
     #[test]
     fn keyform_length_is_checked_before_reserving_the_output() {
-        let keyforms = Rc::new(Object::Array(vec![Rc::new(Object::Floats(vec![0.0]))]));
+        let raw = [0.0f32.to_be_bytes()];
+        let keyforms = Rc::new(Object::Array(vec![Rc::new(Object::Floats(&raw))]));
         assert_eq!(
             pivot_values(&keyforms, 1, usize::MAX),
             Err(Moc2Error::InvalidData("pivot keyform lengths differ"))
         );
+    }
+
+    #[test]
+    fn keyform_arrays_keep_the_serialized_float_bits() {
+        let bits = [0x80000000u32, 0x00000001, 0x7fc00100, 0x3fb00000];
+        let bytes = bits.map(u32::to_be_bytes);
+        let flat = Rc::new(Object::Floats(&bytes));
+        let nested = Rc::new(Object::Array(vec![
+            Rc::new(Object::Floats(&bytes[..2])),
+            Rc::new(Object::Floats(&bytes[2..])),
+        ]));
+        for keyforms in [flat, nested] {
+            let result = pivot_values(&keyforms, 2, 2).unwrap();
+            assert_eq!(
+                result.into_iter().map(f32::to_bits).collect::<Vec<_>>(),
+                bits
+            );
+        }
+    }
+
+    #[test]
+    fn clip_ids_keep_their_order_and_require_every_drawable() {
+        let drawables = HashMap::from([("first".to_owned(), 3), ("second".to_owned(), 9)]);
+        assert_eq!(
+            resolve_clips(" second ,, first , second ", &drawables),
+            [9, 3, 9]
+        );
+        assert!(resolve_clips("first, missing, second", &drawables).is_empty());
     }
 
     #[test]
@@ -1156,7 +1182,7 @@ mod tests {
         reader.read_object().unwrap();
         let reference = reader.read_object().unwrap().unwrap();
         assert!(Rc::ptr_eq(&parent, &reference));
-        assert!(matches!(reference.as_ref(), Object::Text(id) if id == "B_ARM_R_c.02"));
+        assert!(matches!(reference.as_ref(), Object::Text(id) if *id == "B_ARM_R_c.02"));
     }
 
     #[test]
